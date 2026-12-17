@@ -51,6 +51,9 @@
       if (lyrics) lyr.put(lyrics, meta.id);
     });
   }
+  // Stored audio for one song, or null. Blobs read back from IndexedDB are the phone's own
+  // copy, so they keep working after the Files picker's temporary file is gone.
+  const audioBlob = id => get('audio', id).catch(() => null);
 
   async function remove(ids) {
     const gone = new Set(ids);
@@ -63,50 +66,155 @@
     });
   }
 
-  // Tag editor schema: the fields the standalone library keeps (same keys as the desktop editor).
+  // Tag editor schema: the desktop editor's full field list (src/main/metadata.js FIELDS),
+  // so the iPhone offers the same editorial control. Keep the two in step.
   const SCHEMA = [
-    { key: 'title', label: 'Title', type: 'text', group: 'core' },
-    { key: 'performers', label: 'Artist', type: 'list', group: 'core' },
-    { key: 'albumArtists', label: 'Album Artist', type: 'list', group: 'core' },
-    { key: 'album', label: 'Album', type: 'text', group: 'core' },
-    { key: 'genres', label: 'Genre', type: 'list', group: 'core' },
-    { key: 'year', label: 'Year', type: 'number', group: 'core', min: 0, max: 9999 },
-    { key: 'track', label: 'Track #', type: 'number', group: 'core', min: 0, max: 65535 },
-    { key: 'disc', label: 'Disc #', type: 'number', group: 'core', min: 0, max: 65535 },
-    { key: 'beatsPerMinute', label: 'BPM', type: 'number', group: 'details', min: 0, max: 999 },
-    { key: 'comment', label: 'Comment', type: 'multiline', group: 'details' },
-    { key: 'lyrics', label: 'Lyrics (plain or LRC with [mm:ss] times)', type: 'multiline', group: 'lyrics', rows: 12 }
+    // --- Core -------------------------------------------------------------
+    { key: 'title',        label: 'Title',         type: 'text',   group: 'core' },
+    { key: 'performers',   label: 'Artist',        type: 'list',   group: 'core' },
+    { key: 'albumArtists', label: 'Album Artist',  type: 'list',   group: 'core' },
+    { key: 'album',        label: 'Album',         type: 'text',   group: 'core' },
+    { key: 'genres',       label: 'Genre',         type: 'list',   group: 'core' },
+    { key: 'year',         label: 'Year',          type: 'number', group: 'core', min: 0, max: 9999 },
+    { key: 'track',        label: 'Track #',       type: 'number', group: 'core', min: 0, max: 65535 },
+    { key: 'trackCount',   label: 'of',            type: 'number', group: 'core', min: 0, max: 65535 },
+    { key: 'disc',         label: 'Disc #',        type: 'number', group: 'core', min: 0, max: 65535 },
+    { key: 'discCount',    label: 'of',            type: 'number', group: 'core', min: 0, max: 65535 },
+    { key: 'isCompilation',label: 'Part of a compilation', type: 'bool', group: 'core' },
+
+    // --- Credits ----------------------------------------------------------
+    { key: 'composers',      label: 'Composer',    type: 'list', group: 'credits' },
+    { key: 'conductor',      label: 'Conductor',   type: 'text', group: 'credits' },
+    { key: 'remixedBy',      label: 'Remixer',     type: 'text', group: 'credits' },
+    { key: 'performersRole', label: 'Performer Roles', type: 'list', group: 'credits',
+      hint: 'One role per artist, in the same order as Artist' },
+    { key: 'publisher',      label: 'Publisher / Label', type: 'text', group: 'credits' },
+    { key: 'copyright',      label: 'Copyright',   type: 'text', group: 'credits' },
+
+    // --- Details ----------------------------------------------------------
+    { key: 'subtitle',        label: 'Subtitle',    type: 'text',   group: 'details' },
+    { key: 'description',     label: 'Description', type: 'text',   group: 'details' },
+    { key: 'grouping',        label: 'Grouping',    type: 'text',   group: 'details' },
+    { key: 'beatsPerMinute',  label: 'BPM',         type: 'number', group: 'details', min: 0, max: 999 },
+    { key: 'initialKey',      label: 'Initial Key', type: 'text',   group: 'details' },
+    { key: 'isrc',            label: 'ISRC',        type: 'text',   group: 'details' },
+    { key: 'dateTagged',      label: 'Date Tagged', type: 'date',   group: 'details' },
+    { key: 'comment',         label: 'Comment',     type: 'multiline', group: 'details' },
+
+    // --- Lyrics -----------------------------------------------------------
+    { key: 'lyrics', label: 'Lyrics', type: 'multiline', group: 'lyrics', rows: 14 },
+
+    // --- Sort order -------------------------------------------------------
+    { key: 'titleSort',        label: 'Title Sort',        type: 'text', group: 'sorting' },
+    { key: 'albumSort',        label: 'Album Sort',        type: 'text', group: 'sorting' },
+    { key: 'performersSort',   label: 'Artist Sort',       type: 'list', group: 'sorting' },
+    { key: 'albumArtistsSort', label: 'Album Artist Sort', type: 'list', group: 'sorting' },
+    { key: 'composersSort',    label: 'Composer Sort',     type: 'list', group: 'sorting' },
+
+    // --- Identifiers ------------------------------------------------------
+    { key: 'musicBrainzTrackId',         label: 'MB Track Id',          type: 'text', group: 'ids' },
+    { key: 'musicBrainzReleaseId',       label: 'MB Release Id',        type: 'text', group: 'ids' },
+    { key: 'musicBrainzReleaseGroupId',  label: 'MB Release Group Id',  type: 'text', group: 'ids' },
+    { key: 'musicBrainzArtistId',        label: 'MB Artist Id',         type: 'text', group: 'ids' },
+    { key: 'musicBrainzReleaseArtistId', label: 'MB Release Artist Id', type: 'text', group: 'ids' },
+    { key: 'musicBrainzDiscId',          label: 'MB Disc Id',           type: 'text', group: 'ids' },
+    { key: 'musicBrainzReleaseStatus',   label: 'MB Release Status',    type: 'text', group: 'ids' },
+    { key: 'musicBrainzReleaseType',     label: 'MB Release Type',      type: 'text', group: 'ids' },
+    { key: 'musicBrainzReleaseCountry',  label: 'MB Release Country',   type: 'text', group: 'ids' },
+    { key: 'musicIpId',                  label: 'MusicIP / AcoustID',   type: 'text', group: 'ids' },
+    { key: 'amazonId',                   label: 'Amazon ASIN',          type: 'text', group: 'ids' },
+
+    // --- ReplayGain -------------------------------------------------------
+    { key: 'replayGainTrackGain', label: 'Track Gain (dB)', type: 'float', group: 'gain' },
+    { key: 'replayGainTrackPeak', label: 'Track Peak',      type: 'float', group: 'gain' },
+    { key: 'replayGainAlbumGain', label: 'Album Gain (dB)', type: 'float', group: 'gain' },
+    { key: 'replayGainAlbumPeak', label: 'Album Peak',      type: 'float', group: 'gain' }
   ];
-  const GROUPS = [{ key: 'core', label: 'Core' }, { key: 'details', label: 'Details' }, { key: 'lyrics', label: 'Lyrics' }];
-  const list = v => Array.isArray(v) ? v : String(v || '').split(/[;\/]|(?:\s+&\s+)/g).map(x => x.trim()).filter(Boolean);
+  const GROUPS = [
+    { key: 'core',    label: 'Core' },
+    { key: 'credits', label: 'Credits' },
+    { key: 'details', label: 'Details' },
+    { key: 'lyrics',  label: 'Lyrics' },
+    { key: 'sorting', label: 'Sorting' },
+    { key: 'ids',     label: 'Identifiers' },
+    { key: 'gain',    label: 'ReplayGain' }
+  ];
+  const FIELD = new Map(SCHEMA.map(f => [f.key, f]));
+  // Several values are separated by ';' only, so names like AC/DC or Simon & Garfunkel stay whole.
+  const list = v => Array.isArray(v) ? v.map(x => String(x).trim()).filter(Boolean) : String(v || '').split(';').map(x => x.trim()).filter(Boolean);
+  const empty = f => f.type === 'list' ? [] : f.type === 'bool' ? false : '';
+  // Library fields the player shows (title, artist…) live on the track itself; the rest in t.tags.
+  const SHOWN = {
+    title: t => t.title || '', performers: t => list(t.artist === 'Unknown Artist' ? '' : t.artist), albumArtists: t => list(t.albumArtist),
+    album: t => t.album === 'Unknown Album' ? '' : t.album || '', genres: t => list(t.genre), year: t => +t.year || '',
+    track: t => +t.track || '', disc: t => +t.disc || '', beatsPerMinute: t => +t.bpm || '', comment: t => t.comment || ''
+  };
   async function readFields(id) {
     const t = await get('tracks', id);
     if (!t) return null;
     const lyr = await get('lyrics', id);
-    return { fields: {
-      title: t.title || '', performers: list(t.artist === 'Unknown Artist' ? '' : t.artist), albumArtists: list(t.albumArtist),
-      album: t.album === 'Unknown Album' ? '' : t.album || '', genres: list(t.genre), year: +t.year || '', track: +t.track || '',
-      disc: +t.disc || '', beatsPerMinute: +t.bpm || '', comment: t.comment || '', lyrics: lyr?.text || ''
-    }, schema: SCHEMA, groups: GROUPS, art: !!t.art, writesFile: false };
+    const fields = {};
+    for (const f of SCHEMA) fields[f.key] = SHOWN[f.key] ? SHOWN[f.key](t) : (t.tags && f.key in t.tags ? t.tags[f.key] : empty(f));
+    fields.lyrics = lyr?.text || '';
+    return { fields, schema: SCHEMA, groups: GROUPS, art: !!t.art, writesFile: false };
+  }
+  // Same validation as the desktop: unknown fields or wrong types are refused, not guessed.
+  function clean(f, v) {
+    if (f.type === 'list') { if (!Array.isArray(v) && typeof v !== 'string') throw 0; return list(v); }
+    if (f.type === 'bool') { if (typeof v !== 'boolean') throw 0; return v; }
+    if (f.type === 'number') {
+      if (v === '' || v == null || Number(v) === 0) return ''; // 0 = cleared, as on the desktop
+      const n = Number(v); if (!Number.isFinite(n)) throw 0;
+      return Math.min(f.max ?? Infinity, Math.max(f.min ?? 0, Math.round(n)));
+    }
+    if (f.type === 'float') { if (v === '' || v == null) return ''; const n = Number(v); if (!Number.isFinite(n)) throw 0; return n; }
+    if (typeof v !== 'string' && typeof v !== 'number') throw 0;
+    const text = String(v);
+    if (f.type === 'date' && text && !/^\d{4}-\d{2}-\d{2}$/.test(text)) throw 0;
+    return f.type === 'multiline' ? text : text.trim();
+  }
+  // Fields read from the file at import (VortexTags extra) → typed values on the new track.
+  function withFileTags(meta, extra) {
+    const tags = {};
+    for (const [k, raw] of Object.entries(extra || {})) {
+      const f = FIELD.get(k); if (!f || SHOWN[k] && k !== 'beatsPerMinute' && k !== 'comment') continue;
+      let v = String(raw).trim();
+      if (f.type === 'bool') v = /^(1|true|yes)$/i.test(v);
+      else if (f.type === 'number') { v = parseInt(v, 10); if (!Number.isFinite(v)) continue; }
+      else if (f.type === 'float') { v = parseFloat(v); if (!Number.isFinite(v)) continue; }
+      else if (f.type === 'list') v = list(v);
+      else if (f.type === 'date' && !/^\d{4}-\d{2}-\d{2}$/.test(v)) continue;
+      if (k === 'beatsPerMinute') meta.bpm = String(v);
+      else if (k === 'comment') meta.comment = v;
+      else tags[k] = v;
+    }
+    return { ...meta, tags };
   }
   async function edit(id, changes) {
     const t = await get('tracks', id);
-    if (!t || !changes || typeof changes !== 'object') return { status: 404 };
-    const c = changes, n = v => v === '' || v == null ? '' : String(Math.max(0, Math.round(+v) || 0));
-    const next = { ...t };
-    if ('title' in c) next.title = String(c.title || '').trim() || t.file || 'Untitled';
-    if ('performers' in c) next.artist = list(c.performers).join('; ') || 'Unknown Artist';
-    if ('albumArtists' in c) next.albumArtist = list(c.albumArtists).join('; ');
-    if ('album' in c) next.album = String(c.album || '').trim() || 'Unknown Album';
-    if ('genres' in c) next.genre = list(c.genres).join('; ');
-    if ('year' in c) next.year = n(c.year);
-    if ('track' in c) next.track = n(c.track);
-    if ('disc' in c) next.disc = n(c.disc);
-    if ('beatsPerMinute' in c) next.bpm = n(c.beatsPerMinute);
-    if ('comment' in c) next.comment = String(c.comment || '');
+    if (!t) return { status: 404 };
+    if (!changes || typeof changes !== 'object' || Array.isArray(changes)) return { status: 400 };
+    const c = {};
+    try { for (const [k, v] of Object.entries(changes)) { const f = FIELD.get(k); if (!f) throw 0; c[k] = clean(f, v); } }
+    catch { return { status: 400 }; }
+    const next = { ...t, tags: { ...(t.tags || {}) } };
+    const str = v => v === '' ? '' : String(v);
+    for (const [k, v] of Object.entries(c)) {
+      if (k === 'title') next.title = v || t.file || 'Untitled';
+      else if (k === 'performers') next.artist = v.join('; ') || 'Unknown Artist';
+      else if (k === 'albumArtists') next.albumArtist = v.join('; ');
+      else if (k === 'album') next.album = v || 'Unknown Album';
+      else if (k === 'genres') next.genre = v.join('; ');
+      else if (k === 'year') next.year = str(v);
+      else if (k === 'track') next.track = str(v);
+      else if (k === 'disc') next.disc = str(v);
+      else if (k === 'beatsPerMinute') next.bpm = str(v);
+      else if (k === 'comment') next.comment = v;
+      else if (k !== 'lyrics') next.tags[k] = v;
+    }
     await put('tracks', next);
     if ('lyrics' in c) {
-      const text = String(c.lyrics || '');
+      const text = c.lyrics;
       if (text.trim()) await put('lyrics', { format: /^\s*\[\d{1,3}:\d{2}/m.test(text) ? 'lrc' : 'txt', text }, id);
       else await tx('lyrics', 'readwrite', s => done(s.delete(id)));
     }
@@ -121,7 +229,7 @@
   }
 
   // Same membership rules as the PC server's /action.
-  async function action({ action, id, playlist, name, changes }) {
+  async function action({ action, id, playlist, name, changes, seconds }) {
     if (action === 'edit') return edit(id, changes);
     const track = typeof id === 'string' && await get('tracks', id);
     if (!track) return { status: 404 };
@@ -131,6 +239,11 @@
       const ids = new Set(favorites);
       if (action === 'favorite') ids.add(id); else ids.delete(id);
       await put('meta', [...ids], 'favorites');
+    } else if (action === 'duration') {
+      // Filled in on first play when the file's headers did not say how long it is.
+      const d = Number(seconds);
+      if (!(d > 0 && d < 360000)) return { status: 400 };
+      if (!(track.duration > 0)) await put('tracks', { ...track, duration: d, bitrate: track.bitrate || Math.round(track.size * 8 / d / 1000) });
     } else if (action === 'played') {
       await put('meta', [id, ...recent.filter(x => x !== id)].slice(0, 100), 'recent');
       await put('tracks', { ...track, plays: (track.plays || 0) + 1, lastPlayed: Date.now() });
@@ -207,5 +320,5 @@
     return { used: est.usage || 0, quota: est.quota || 0 };
   }
 
-  root.VortexDB = { open, get, all, put, addTrack, remove, collections, action, handle, ranged, usage };
+  root.VortexDB = { open, get, all, put, addTrack, withFileTags, audioBlob, remove, collections, action, handle, ranged, usage };
 })(globalThis);

@@ -76,3 +76,18 @@ output{position:fixed;bottom:calc(140px + env(safe-area-inset-bottom));align-sel
 .editor details{border-top:1px solid var(--line);padding:8px 0}.editor summary{font-weight:700;padding:8px 0;cursor:pointer}
 .editor .cover{display:flex;gap:12px;align-items:center;margin:10px 0}.editor .cover img{width:84px;height:84px;object-fit:cover;border-radius:10px;background:var(--raised)}
 .editor .bar{position:sticky;bottom:-20px;background:#161620;padding:12px 0;display:flex;gap:8px}.editor .bar button{flex:1}
+
+#importing{position:fixed;inset:auto 12px calc(150px + env(safe-area-inset-bottom));margin:auto;max-width:520px;z-index:10;background:#161620;border:1px solid #00f0ff44;border-radius:18px;padding:16px;box-shadow:0 18px 40px #000c;display:grid;gap:8px}
+#importing .what{color:#e8e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:0}
+#importing progress{width:100%;height:8px;accent-color:var(--accent)}
+#importing .hint{font-size:12px;margin:0}
+
+/* Track editing: select mode and editor states */
+#tools{flex-wrap:wrap}
+#tracks.selecting .row .track::before{content:'';flex:none;width:22px;height:22px;border-radius:50%;border:2px solid var(--dim)}
+#tracks.selecting .row.selected .track::before{background:var(--accent);border-color:var(--accent);box-shadow:inset 0 0 0 3px #0a0a0f}
+#tracks.selecting .row.selected{background:#00f0ff0d}
+#editNow{background:none;font-size:22px;padding:0}
+.editor label.mixed span{color:#ffb86b}
+.editor label.changed span{color:var(--accent)}
+.editor input::placeholder,.editor textarea::placeholder{color:#8a8aa5}

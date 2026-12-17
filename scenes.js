@@ -1,7 +1,7 @@
 ﻿'use strict';
 // Render on a separate canvas so the original scope modes retain their 2D context.
 window.vortexScenes = (() => {
-  const canvas = document.getElementById('scene');
+  let canvas = document.getElementById('scene');
   const panel = document.getElementById('vizPanel');
   const modes = ["horizon","tunnel","aurora","plasma","road","bloom","nebula","chrome","cathedral"];
   let gl, program, failed = false;
@@ -122,67 +122,88 @@ window.vortexScenes = (() => {
     }
     gl_FragColor=vec4(1.-exp(-c*(1.05+.5*mid+.44*high+.65*hit)),1.);
   }`;
-  let lost = false, budget = 1, slowFrames = 0, last = 0;
-  canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); lost = true; });
-  canvas.addEventListener('webglcontextrestored', () => { lost = false; gl = null; });
+  let lost = false, lostAt = 0, budget = 1, slowFrames = 0, fastFrames = 0, last = 0, attempts = 0, loc = null;
+  function watch(c) {
+    c.addEventListener('webglcontextlost', e => { e.preventDefault(); lost = true; lostAt = performance.now(); });
+    c.addEventListener('webglcontextrestored', () => { lost = false; gl = null; });
+  }
+  watch(canvas);
+  // iOS often drops the GPU context when the app goes to the background and never gives
+  // it back. A fresh canvas gets a fresh context, so the scene comes back by itself.
+  function replaceCanvas() {
+    const fresh = canvas.cloneNode(false);
+    canvas.replaceWith(fresh);
+    canvas = fresh; watch(canvas);
+    gl = null; lost = false; loc = null;
+  }
   function init() {
-    gl = canvas.getContext('webgl',{alpha:false,antialias:false,powerPreference:'high-performance'}) ||
+    gl = canvas.getContext('webgl',{alpha:false,antialias:false,depth:false,stencil:false,preserveDrawingBuffer:false,powerPreference:'high-performance'}) ||
          canvas.getContext('experimental-webgl',{alpha:false,antialias:false});
     if (!gl) throw Error('WebGL unavailable');
+    if (gl.isContextLost()) throw Error('GPU busy');
     program = gl.createProgram();
     function attach(type,source) {
       const shader = gl.createShader(type);
       gl.shaderSource(shader,source); gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+      if (!gl.getShaderParameter(shader,gl.COMPILE_STATUS) && !gl.isContextLost()) throw Error(gl.getShaderInfoLog(shader) || 'shader failed');
       gl.attachShader(program,shader);
     }
     attach(gl.VERTEX_SHADER,'attribute vec2 pos; void main(){gl_Position=vec4(pos,0.,1.);}');
-    attach(gl.FRAGMENT_SHADER,fragment);
+    // Fall back to mediump on GPUs without high precision in fragment shaders.
+    attach(gl.FRAGMENT_SHADER,'#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n'+fragment.replace('precision highp float;',''));
     gl.linkProgram(program);
-    if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+    if (!gl.getProgramParameter(program,gl.LINK_STATUS) && !gl.isContextLost()) throw Error(gl.getProgramInfoLog(program) || 'link failed');
     gl.useProgram(program);
     gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
     const pos=gl.getAttribLocation(program,'pos');
     gl.enableVertexAttribArray(pos);
     gl.vertexAttribPointer(pos,2,gl.FLOAT,false,0,0);
+    loc = {};
+    for (const key of ['size','mode','time','bass','mid','high','hit']) loc[key] = gl.getUniformLocation(program,key);
   }
   const full = document.getElementById('expandViz');
-  full.onclick = () => document.fullscreenElement ? document.exitFullscreen() : panel.requestFullscreen();
-  document.addEventListener('fullscreenchange', () => {
-    full.textContent = document.fullscreenElement ? 'Exit fullscreen' : 'Fullscreen';
+  const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement;
+  const exitFs = () => (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+  full.onclick = () => fsElement() ? exitFs() : (panel.requestFullscreen || panel.webkitRequestFullscreen)?.call(panel);
+  for (const ev of ['fullscreenchange','webkitfullscreenchange']) document.addEventListener(ev, () => {
+    full.textContent = fsElement() ? 'Exit fullscreen' : 'Fullscreen';
     window.app?.resizeCanvas();
   });
-  panel.querySelector('.panel-close').addEventListener('click', () => {
-    if (document.fullscreenElement) document.exitFullscreen();
-  });
+  panel.querySelector('.panel-close').addEventListener('click', () => { if (fsElement()) exitFs(); });
   return (name,motion) => {
     const mode = modes.indexOf(name);
     canvas.hidden = mode < 0 || failed;
     if (canvas.hidden) return false;
+    if (lost || gl?.isContextLost()) {
+      if (!lostAt) lostAt = performance.now();
+      if (performance.now() - lostAt > 1500) replaceCanvas(); else return true;
+    } else lostAt = 0;
     if (!gl) {
-      try { init(); } catch (e) {
-        console.warn(e); failed = canvas.hidden = true; gl = null;
+      try { init(); attempts = 0; } catch (e) {
+        console.warn(e); gl = null;
+        // A busy GPU gets a few retries; a real lack of support falls back to Bars for good.
+        if (++attempts < 4 && !/unavailable|ERROR/.test(String(e.message))) { replaceCanvas(); return true; }
+        failed = canvas.hidden = true;
         window.app.toast('3D scenes are not supported here (' + String(e.message||e).slice(0,80) + '). Showing Bars.');
         return false;
       }
     }
-    if (lost || gl.isContextLost()) return true; // keep the scene canvas; it re-inits when restored
-    // Phones: cap the pixel count, and drop resolution further if frames run slow,
-    // so the GPU never stalls long enough for iOS to kill the context.
+    // Phones: cap the pixel count, drop resolution if frames run slow (so the GPU never
+    // stalls long enough for iOS to kill the context), and creep back up when it's smooth.
     const now = performance.now(), dt = last ? now - last : 16; last = now;
-    if (dt > 45 && dt < 500) { if (++slowFrames > 20) { budget = Math.max(.35, budget * .8); slowFrames = 0; } } else slowFrames = 0;
+    if (dt > 45 && dt < 500) { fastFrames = 0; if (++slowFrames > 20) { budget = Math.max(.35, budget * .8); slowFrames = 0; } }
+    else if (dt < 24) { slowFrames = 0; if (++fastFrames > 240 && budget < 1) { budget = Math.min(1, budget * 1.1); fastFrames = 0; } }
     const touch = matchMedia('(pointer: coarse)').matches;
     const cssW = Math.max(1,canvas.clientWidth), cssH = Math.max(1,canvas.clientHeight);
     const cap = touch ? Math.sqrt(450000/(cssW*cssH)) : 1600/Math.max(cssW,cssH);
-    const scale = Math.min(devicePixelRatio, cap) * budget;
-    const w=Math.max(1,Math.round(canvas.clientWidth*scale)),h=Math.max(1,Math.round(canvas.clientHeight*scale));
+    const scale = Math.min(devicePixelRatio || 1, cap) * budget;
+    const w=Math.max(1,Math.round(cssW*scale)),h=Math.max(1,Math.round(cssH*scale));
     if(canvas.width!==w || canvas.height!==h){canvas.width=w;canvas.height=h;}
     gl.viewport(0,0,w,h);
-    const loc = key => gl.getUniformLocation(program,key);
-    gl.uniform2f(loc('size'),w,h);
-    gl.uniform1f(loc('mode'),mode);
-    for (const key of ['time','bass','mid','high','hit']) gl.uniform1f(loc(key),motion[key]);
+    gl.uniform2f(loc.size,w,h);
+    gl.uniform1f(loc.mode,mode);
+    for (const key of ['time','bass','mid','high','hit']) gl.uniform1f(loc[key],Number.isFinite(motion[key])?motion[key]:0);
     gl.drawArrays(gl.TRIANGLES,0,3);
     return true;
   };
