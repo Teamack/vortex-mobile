@@ -348,13 +348,15 @@ if('mediaSession' in navigator) {
   }
 }
 
-let context, analyser, gain, filters=[], enabled=false, frame, activeCue;
+let context, analyser, gain, filters=[], enabled=false, frame, activeCue, motion, motionBins;
 const frequencies=[31,62,125,250,500,1000,2000,4000,8000,16000];
 function effects() {
   if(!context){
     context=new (window.AudioContext||window.webkitAudioContext)();
     analyser=context.createAnalyser();
     analyser.fftSize=1024;
+    motionBins=new Float32Array(analyser.frequencyBinCount);
+    motion=createMusicMotion();
     gain=context.createGain();
     gain.gain.value=Number($('volume').value)/100;
     audio.volume=1;
@@ -388,8 +390,11 @@ function draw() {
   cancelAnimationFrame(frame);
   if(panel!=='vizPanel'||page!=='now'||!analyser)return;
   analyser.getByteFrequencyData(bins);
+  analyser.getFloatFrequencyData(motionBins);
+  // Scenes take bass/mid/high/hit/time (same as the desktop), not raw bins.
+  const levels=motion(motionBins,context.sampleRate/analyser.fftSize,performance.now());
   const bars=$('bars');
-  bars.hidden=window.vortexScenes($('mode').value,bins);
+  bars.hidden=window.vortexScenes($('mode').value,levels);
   if(!bars.hidden) {
     const c=bars.getContext('2d');
     bars.width=bars.clientWidth;bars.height=bars.clientHeight;
