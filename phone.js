@@ -27,12 +27,14 @@ function button(label, action, cls) {
   node.onclick = action;
   return node;
 }
+const artVersion=new Map();
+const artSrc=id=>'art/'+id+(artVersion.has(id)?'?v='+artVersion.get(id):'');
 function image(t) {
   const img = el('img');
   img.alt = '';
   img.loading = 'lazy';
   img.onerror = () => { img.onerror=null; img.src='icon.ico'; };
-  img.src = t.art ? 'art/'+t.id : 'icon.ico';
+  img.src = t.art ? artSrc(t.id) : 'icon.ico';
   return img;
 }
 function describe(node,t) {
@@ -179,6 +181,7 @@ function menu(t) {
   const box=$('actions');
   const option=(label,fn)=>button(label,()=>{dialog.close();fn();});
   box.replaceChildren(option('Play next',()=>enqueue(t,true)),option('Add to queue',()=>enqueue(t,false)),
+    option('Edit info',()=>editInfo(t)),
     option(favorites.includes(t.id)?'Remove from favorites':'Add to favorites',()=>favorite(t)),
     ...(LOCAL?[option('Remove from iPhone',()=>{if(confirm('Remove “'+t.title+'” from this iPhone?'))window.vortexLocal.remove([t.id]).then(load);})]:[option('Play on PC',()=>{
       const list=visible.some(v=>v.id===t.id)?visible.map(v=>v.id):[t.id];
@@ -200,6 +203,94 @@ function menu(t) {
   dialog.showModal();
 }
 $('close').onclick=()=>dialog.close();
+
+/* --- Tag editor: same fields as the desktop editor. Over the PC link it writes into the
+   file on the PC; in the standalone app it updates VORTEX's copy on the iPhone. --- */
+async function editInfo(t) {
+  let data;
+  try { data = await request('tags/'+t.id); } catch(e) { return toast(e.message||'Could not read this track’s info.'); }
+  const box=$('editDialog'), inputs=new Map();
+  const head=el('div',null,'line');
+  head.append(el('h2','Edit info'),button('×',()=>box.close()));
+  const note=el('p',data.writesFile?'Saves into the file on your PC, like the desktop editor.':'Saves in VORTEX on this iPhone. The audio file itself is not changed.');
+  const coverRow=el('div',null,'cover'), coverImg=el('img');
+  coverImg.src=data.art?artSrc(t.id):'icon.ico';coverImg.alt='';
+  const pick=Object.assign(el('input'),{type:'file',accept:'image/*',hidden:true});
+  pick.onchange=async()=>{
+    const file=pick.files?.[0]; if(!file)return;
+    try{
+      // Re-encode to JPEG (handles HEIC from Photos) and keep it a sensible size.
+      const bmp=await createImageBitmap(file), scale=Math.min(1,1400/Math.max(bmp.width,bmp.height));
+      const c=Object.assign(document.createElement('canvas'),{width:Math.round(bmp.width*scale),height:Math.round(bmp.height*scale)});
+      c.getContext('2d').drawImage(bmp,0,0,c.width,c.height);
+      const jpg=await new Promise(ok=>c.toBlob(ok,'image/jpeg',.9));
+      const res=await fetch('cover/'+t.id,{method:'POST',headers:{'Content-Type':'image/jpeg'},body:jpg});
+      if(!res.ok)throw Error();
+      artVersion.set(t.id,Date.now());t.art=true;coverImg.src=artSrc(t.id);
+      toast('Cover saved');render();if(current()?.id===t.id)$('cover').src=artSrc(t.id);
+    }catch{toast('Could not save that picture.');}
+    pick.value='';
+  };
+  coverRow.append(coverImg,button('Change cover',()=>pick.click()),pick);
+  const form=el('form');
+  form.onsubmit=e=>e.preventDefault();
+  for(const g of data.groups){
+    const fields=data.schema.filter(f=>f.group===g.key);
+    if(!fields.length)continue;
+    const section=el('details');section.open=g.key==='core';
+    section.append(el('summary',g.label));
+    for(const f of fields){
+      const v=data.fields[f.key];
+      const label=el('label',null,f.type==='bool'?'check':'');
+      let input;
+      if(f.type==='multiline'){input=el('textarea');input.rows=f.rows||4;input.value=v||'';}
+      else{
+        input=el('input');
+        if(f.type==='bool'){input.type='checkbox';input.checked=!!v;}
+        else if(f.type==='date'){input.type='date';input.value=v||'';}
+        else{
+          input.value=Array.isArray(v)?v.join('; '):(v??'');
+          if(f.type==='number'){input.inputMode='numeric';input.pattern='[0-9]*';}
+          if(f.type==='float')input.inputMode='decimal';
+          if(f.type==='list')input.placeholder='Separate several with ;';
+        }
+      }
+      inputs.set(f.key,{f,input,original:f.type==='bool'?!!v:Array.isArray(v)?v.join('; '):String(v??'')});
+      if(f.type==='bool')label.append(input,el('span',f.label));
+      else label.append(el('span',f.label+(f.hint?' · '+f.hint:'')),input);
+      section.append(label);
+    }
+    form.append(section);
+  }
+  const save=button('Save',async()=>{
+    const changes={};
+    for(const [key,{f,input,original}] of inputs){
+      const now=f.type==='bool'?input.checked:input.value.trim();
+      if(now===original||(f.type!=='bool'&&now===original.trim()))continue;
+      if(f.type==='list')changes[key]=now.split(';').map(s=>s.trim()).filter(Boolean);
+      else if(f.type==='number'||f.type==='float'){
+        if(now!==''&&!Number.isFinite(Number(now)))return toast(f.label+' must be a number.');
+        changes[key]=now===''?0:Number(now);
+      }
+      else changes[key]=now;
+    }
+    if(!Object.keys(changes).length)return box.close();
+    save.disabled=true;save.textContent='Saving…';
+    try{
+      const res=await request('action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'edit',id:t.id,changes})});
+      if(res.track)Object.assign(t,res.track);
+      box.close();toast('Saved');
+      const playing=current()?.id===t.id;
+      render();
+      if(playing){$('title').textContent=t.title;$('artist').textContent=t.artist+' · '+t.album;describe($('open'),t);if(panel==='lyrics')loadLyrics();}
+    }catch{toast('Could not save. Is the file open or read-only on the PC?');save.disabled=false;save.textContent='Save';}
+  },'accent');
+  save.type='button';
+  const bar=el('div',null,'bar');bar.append(button('Cancel',()=>box.close()),save);
+  box.replaceChildren(head,note,coverRow,form,bar);
+  box.showModal();
+}
+$('editDialog').addEventListener('click',e=>{if(e.target===$('editDialog'))$('editDialog').close();});
 function enqueue(t,next) {
   queue.splice(next?index+1:queue.length,0,t);
   renderQueue();toast(next?'Playing next':'Added to queue');

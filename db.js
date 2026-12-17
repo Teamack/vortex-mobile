@@ -63,8 +63,66 @@
     });
   }
 
+  // Tag editor schema: the fields the standalone library keeps (same keys as the desktop editor).
+  const SCHEMA = [
+    { key: 'title', label: 'Title', type: 'text', group: 'core' },
+    { key: 'performers', label: 'Artist', type: 'list', group: 'core' },
+    { key: 'albumArtists', label: 'Album Artist', type: 'list', group: 'core' },
+    { key: 'album', label: 'Album', type: 'text', group: 'core' },
+    { key: 'genres', label: 'Genre', type: 'list', group: 'core' },
+    { key: 'year', label: 'Year', type: 'number', group: 'core', min: 0, max: 9999 },
+    { key: 'track', label: 'Track #', type: 'number', group: 'core', min: 0, max: 65535 },
+    { key: 'disc', label: 'Disc #', type: 'number', group: 'core', min: 0, max: 65535 },
+    { key: 'beatsPerMinute', label: 'BPM', type: 'number', group: 'details', min: 0, max: 999 },
+    { key: 'comment', label: 'Comment', type: 'multiline', group: 'details' },
+    { key: 'lyrics', label: 'Lyrics (plain or LRC with [mm:ss] times)', type: 'multiline', group: 'lyrics', rows: 12 }
+  ];
+  const GROUPS = [{ key: 'core', label: 'Core' }, { key: 'details', label: 'Details' }, { key: 'lyrics', label: 'Lyrics' }];
+  const list = v => Array.isArray(v) ? v : String(v || '').split(/[;\/]|(?:\s+&\s+)/g).map(x => x.trim()).filter(Boolean);
+  async function readFields(id) {
+    const t = await get('tracks', id);
+    if (!t) return null;
+    const lyr = await get('lyrics', id);
+    return { fields: {
+      title: t.title || '', performers: list(t.artist === 'Unknown Artist' ? '' : t.artist), albumArtists: list(t.albumArtist),
+      album: t.album === 'Unknown Album' ? '' : t.album || '', genres: list(t.genre), year: +t.year || '', track: +t.track || '',
+      disc: +t.disc || '', beatsPerMinute: +t.bpm || '', comment: t.comment || '', lyrics: lyr?.text || ''
+    }, schema: SCHEMA, groups: GROUPS, art: !!t.art, writesFile: false };
+  }
+  async function edit(id, changes) {
+    const t = await get('tracks', id);
+    if (!t || !changes || typeof changes !== 'object') return { status: 404 };
+    const c = changes, n = v => v === '' || v == null ? '' : String(Math.max(0, Math.round(+v) || 0));
+    const next = { ...t };
+    if ('title' in c) next.title = String(c.title || '').trim() || t.file || 'Untitled';
+    if ('performers' in c) next.artist = list(c.performers).join('; ') || 'Unknown Artist';
+    if ('albumArtists' in c) next.albumArtist = list(c.albumArtists).join('; ');
+    if ('album' in c) next.album = String(c.album || '').trim() || 'Unknown Album';
+    if ('genres' in c) next.genre = list(c.genres).join('; ');
+    if ('year' in c) next.year = n(c.year);
+    if ('track' in c) next.track = n(c.track);
+    if ('disc' in c) next.disc = n(c.disc);
+    if ('beatsPerMinute' in c) next.bpm = n(c.beatsPerMinute);
+    if ('comment' in c) next.comment = String(c.comment || '');
+    await put('tracks', next);
+    if ('lyrics' in c) {
+      const text = String(c.lyrics || '');
+      if (text.trim()) await put('lyrics', { format: /^\s*\[\d{1,3}:\d{2}/m.test(text) ? 'lrc' : 'txt', text }, id);
+      else await tx('lyrics', 'readwrite', s => done(s.delete(id)));
+    }
+    return { status: 200, body: { ok: true, track: next } };
+  }
+  async function cover(id, blob) {
+    const t = await get('tracks', id);
+    if (!t) return { status: 404 };
+    await put('art', blob, id);
+    await put('tracks', { ...t, art: true });
+    return { status: 200, body: { ok: true, art: true } };
+  }
+
   // Same membership rules as the PC server's /action.
-  async function action({ action, id, playlist, name }) {
+  async function action({ action, id, playlist, name, changes }) {
+    if (action === 'edit') return edit(id, changes);
     const track = typeof id === 'string' && await get('tracks', id);
     if (!track) return { status: 404 };
     const { favorites, recent } = await collections();
@@ -109,6 +167,18 @@
   async function handle(route, request) {
     const method = request.method;
     if (route === 'pair') return new Response(null, { status: 204 });
+    const coverRoute = /^cover\/([\w-]+)$/.exec(route);
+    if (coverRoute && method === 'POST') {
+      const type = request.headers.get('content-type');
+      if (!['image/jpeg', 'image/png'].includes(type)) return new Response(null, { status: 403 });
+      const r = await cover(coverRoute[1], new Blob([await request.arrayBuffer()], { type }));
+      return r.body ? json(r.body) : new Response(null, { status: r.status });
+    }
+    const tagRoute = /^tags\/([\w-]+)$/.exec(route);
+    if (tagRoute && method === 'GET') {
+      const r = await readFields(tagRoute[1]);
+      return r ? json(r) : new Response(null, { status: 404 });
+    }
     if (route === 'action' && method === 'POST') {
       const r = await action(await request.json());
       return r.body ? json(r.body) : new Response(null, { status: r.status });

@@ -122,8 +122,12 @@ window.vortexScenes = (() => {
     }
     gl_FragColor=vec4(1.-exp(-c*(1.05+.5*mid+.44*high+.65*hit)),1.);
   }`;
+  let lost = false, budget = 1, slowFrames = 0, last = 0;
+  canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); lost = true; });
+  canvas.addEventListener('webglcontextrestored', () => { lost = false; gl = null; });
   function init() {
-    gl = canvas.getContext('webgl',{alpha:false,antialias:false});
+    gl = canvas.getContext('webgl',{alpha:false,antialias:false,powerPreference:'high-performance'}) ||
+         canvas.getContext('experimental-webgl',{alpha:false,antialias:false});
     if (!gl) throw Error('WebGL unavailable');
     program = gl.createProgram();
     function attach(type,source) {
@@ -158,12 +162,20 @@ window.vortexScenes = (() => {
     if (canvas.hidden) return false;
     if (!gl) {
       try { init(); } catch (e) {
-        console.warn(e); failed = canvas.hidden = true;
-        window.app.toast('WebGL unavailable. Using Spectrum.');
+        console.warn(e); failed = canvas.hidden = true; gl = null;
+        window.app.toast('3D scenes are not supported here (' + String(e.message||e).slice(0,80) + '). Showing Bars.');
         return false;
       }
     }
-    const scale = Math.min(devicePixelRatio,1600/Math.max(1,canvas.clientWidth,canvas.clientHeight));
+    if (lost || gl.isContextLost()) return true; // keep the scene canvas; it re-inits when restored
+    // Phones: cap the pixel count, and drop resolution further if frames run slow,
+    // so the GPU never stalls long enough for iOS to kill the context.
+    const now = performance.now(), dt = last ? now - last : 16; last = now;
+    if (dt > 45 && dt < 500) { if (++slowFrames > 20) { budget = Math.max(.35, budget * .8); slowFrames = 0; } } else slowFrames = 0;
+    const touch = matchMedia('(pointer: coarse)').matches;
+    const cssW = Math.max(1,canvas.clientWidth), cssH = Math.max(1,canvas.clientHeight);
+    const cap = touch ? Math.sqrt(450000/(cssW*cssH)) : 1600/Math.max(cssW,cssH);
+    const scale = Math.min(devicePixelRatio, cap) * budget;
     const w=Math.max(1,Math.round(canvas.clientWidth*scale)),h=Math.max(1,Math.round(canvas.clientHeight*scale));
     if(canvas.width!==w || canvas.height!==h){canvas.width=w;canvas.height=h;}
     gl.viewport(0,0,w,h);

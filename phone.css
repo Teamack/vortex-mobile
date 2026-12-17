@@ -67,3 +67,12 @@ output{position:fixed;bottom:calc(140px + env(safe-area-inset-bottom));align-sel
 @media(max-width:360px){#tabs button{font-size:12px}header{padding-inline:9px;gap:5px}#status{font-size:11px}}
 
 #bundle{padding:10px 8px;color:var(--accent);font-size:13px;text-decoration:none;background:#00f0ff10;border-radius:10px;white-space:nowrap}
+
+.editor{max-height:92dvh;overflow:auto;border-radius:22px 22px 0 0}
+.editor label{display:grid;gap:5px;font:13px system-ui;color:var(--dim);margin:10px 0}
+.editor label.check{display:flex;color:inherit}.editor label.check input{width:auto;min-height:0}
+.editor input,.editor textarea{background:#ffffff0d;border:1px solid var(--line);color:#e8e8f0}
+.editor textarea{font:15px system-ui;border-radius:10px;padding:10px;width:100%;resize:vertical}
+.editor details{border-top:1px solid var(--line);padding:8px 0}.editor summary{font-weight:700;padding:8px 0;cursor:pointer}
+.editor .cover{display:flex;gap:12px;align-items:center;margin:10px 0}.editor .cover img{width:84px;height:84px;object-fit:cover;border-radius:10px;background:var(--raised)}
+.editor .bar{position:sticky;bottom:-20px;background:#161620;padding:12px 0;display:flex;gap:8px}.editor .bar button{flex:1}

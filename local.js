@@ -23,7 +23,16 @@
     return;
   }
   try {
-    await navigator.serviceWorker.register('sw.js');
+    const reg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+    const hadController = !!navigator.serviceWorker.controller;
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) return; // first install, handled below
+      const audio = document.querySelector('audio');
+      const apply = () => location.reload();
+      if (!audio || audio.paused) apply();
+      else { window.app?.toast?.('VORTEX updated. It will reload when you pause.'); audio.addEventListener('pause', apply, { once: true }); }
+    });
     if (!navigator.serviceWorker.controller) {
       // First visit: wait until the worker controls this page, so data routes go to the phone's storage.
       await new Promise(ok => {
@@ -156,4 +165,9 @@
     importFiles
   };
   boot();
+  // Build number at the bottom of the library, so it's easy to tell which version is running.
+  const build = document.createElement('p');
+  build.id = 'build'; build.style.cssText = 'text-align:center;margin:28px 0 8px;font-size:12px';
+  build.textContent = 'VORTEX for iPhone · build b33bef30c279';
+  document.getElementById('library').append(build);
 })();

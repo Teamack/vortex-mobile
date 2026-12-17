@@ -2,10 +2,10 @@
 /* VORTEX standalone service worker: keeps the app working offline and answers
    the player's data routes from the phone's own storage (no PC needed). */
 importScripts('db.js');
-const VERSION = "dc7aa2b9fbbb";
+const VERSION = "b33bef30c279";
 const SHELL = ["./","index.html","phone.css","phone.js","scenes.js","timed.js","music-motion.js","db.js","tags.js","local.js","icon.ico","icon.png","manifest.webmanifest"];
 const CACHE = 'vortex-shell-' + VERSION;
-const DATA = /^(library|collections|action|pair|(audio|art|lyrics|download)\/[\w-]+)$/;
+const DATA = /^(library|collections|action|pair|(audio|art|lyrics|download|tags|cover)\/[\w-]+)$/;
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -28,12 +28,16 @@ self.addEventListener('fetch', e => {
     return;
   }
   if (e.request.method !== 'GET') return;
-  // App shell: cache first, refresh in the background when online.
+  // App shell: network first (so a new version shows up on the next open), falling back
+  // to the saved copy when offline or the connection is too slow.
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const key = route === '' ? 'index.html' : route;
-    const hit = await cache.match(key, { ignoreSearch: true });
-    const fresh = fetch(e.request).then(r => { if (r.ok && SHELL.includes(key)) cache.put(key, r.clone()); return r; }).catch(() => null);
-    return hit || (await fresh) || new Response('Offline', { status: 503 });
+    const fresh = fetch(e.request, { cache: 'no-cache' })
+      .then(r => { if (r.ok && SHELL.includes(key)) cache.put(key, r.clone()); return r; }).catch(() => null);
+    const slow = new Promise(ok => setTimeout(() => ok(null), 3000));
+    const net = await Promise.race([fresh, slow]);
+    if (net && net.ok) return net;
+    return (await cache.match(key, { ignoreSearch: true })) || (await fresh) || new Response('Offline', { status: 503 });
   })());
 });
