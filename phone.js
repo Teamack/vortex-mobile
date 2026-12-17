@@ -269,7 +269,7 @@ function playAt(i,offset=0) {
   index=i;
   const t=current();
   played=false;resumeAt=offset||null;
-  audio.src='audio/'+t.id;
+  audio.src=srcFor(t.id);window.vortexLocal?.prefetch?.(queue.slice(i+1,i+3).map(x=>x.id));
   if(offset>0)audio.currentTime=offset;
   resume();
   $('tabs').children[1].disabled=false;
@@ -286,6 +286,9 @@ function playAt(i,offset=0) {
   if('mediaSession' in navigator && window.MediaMetadata) navigator.mediaSession.metadata=new MediaMetadata({title:t.title,artist:t.artist,album:t.album,artwork:t.art?[{src:'art/'+t.id}]:[]});
 }
 $('cover').onerror=()=>{if(!$('cover').src.endsWith('icon.ico')) $('cover').src='icon.ico';};
+// Standalone app: play straight from phone storage (blob URL) so background playback
+// never depends on the service worker, which iOS may freeze while the screen is off.
+const srcFor=id=>window.vortexLocal?.audioUrl?.(id)||'audio/'+id;
 function resume() {
   context?.resume().catch(()=>{});
   audio.play().catch(e=>{if(e.name!=='AbortError') toast('Tap play or check the connection and format.');});
@@ -336,11 +339,12 @@ audio.ontimeupdate=()=>{
   $('seek').value=audio.duration?audio.currentTime/audio.duration*1000:0;
   if(panel==='lyrics') highlight();
 };
-$('mute').onclick=()=>{audio.muted=!audio.muted;$('mute').textContent=audio.muted?'Unmute':'Mute';};
+$('mute').onclick=()=>{userMuted=!userMuted;applyMute();$('mute').textContent=userMuted?'Unmute':'Mute';};
 $('volume').oninput=()=>{
   const v=$('volume').value/100;
-  if(gain) gain.gain.value=v;
-  else {audio.volume=v;if(Math.abs(audio.volume-v)>.01) toast('Use your phone’s volume buttons.');}
+  if(gain) gain.gain.value=userMuted?0:v;
+  audio.volume=v;
+  if(!fxLive&&Math.abs(audio.volume-v)>.01) toast('Use your phone’s volume buttons.');
 };
 if('mediaSession' in navigator) {
   for(const [action,fn] of Object.entries({play:resume,pause:()=>audio.pause(),nexttrack:()=>next(),previoustrack:$('prev').onclick})) {
@@ -359,8 +363,7 @@ function effects() {
     motion=createMusicMotion();
     gain=context.createGain();
     gain.gain.value=Number($('volume').value)/100;
-    audio.volume=1;
-    let output=context.createMediaElementSource(audio);
+    let output=context.createMediaElementSource(fx);
     filters=frequencies.map(hz=>{
       const band=context.createBiquadFilter();
       band.type='peaking';band.frequency.value=hz;band.Q.value=1.2;
@@ -369,12 +372,51 @@ function effects() {
     });
     output.connect(analyser).connect(gain).connect(context.destination);
   }
-  context.resume().catch(()=>toast('Tap play to resume audio.'));
+  context.resume().catch(()=>{});
+  route();
 }
+
+/* iOS suspends Web Audio when the screen locks, and anything routed through it goes
+   silent. So the main <audio> element is never connected to Web Audio. While the screen
+   is on and EQ/visualizer are in use, a mirror element (fx) plays the same track in sync
+   through the effects and the main element is muted. When the screen locks we just unmute
+   the main element: it is already playing, so iOS keeps it going in the background. */
+const fx=new Audio();fx.preload='auto';
+let fxLive=false, userMuted=false, retryArmed=false;
+const wantFx=()=>!!context&&!document.hidden&&(enabled||panel==='vizPanel')&&!!current()&&!audio.paused;
+function applyMute(){audio.muted=fxLive||userMuted;if(gain)gain.gain.value=userMuted?0:Number($('volume').value)/100;}
+function dropFx(){fxLive=false;fx.pause();applyMute();}
+function route(){
+  if(!wantFx()){if(fxLive||!fx.paused)dropFx();return;}
+  const id=current().id;
+  if(fx.dataset.id!==id){fx.dataset.id=id;fx.src=srcFor(id);}
+  if(Math.abs(fx.currentTime-audio.currentTime)>.25){try{fx.currentTime=audio.currentTime;}catch{}}
+  if(!fx.paused){fxLive=true;applyMute();return;}
+  context.resume().catch(()=>{});
+  fx.play().then(()=>{
+    if(!wantFx()||fx.dataset.id!==current()?.id)return dropFx();
+    try{fx.currentTime=audio.currentTime;}catch{}
+    fxLive=true;applyMute();
+  }).catch(()=>{
+    dropFx();
+    // Needs a tap after unlocking: retry effects on the next touch.
+    if(!retryArmed){retryArmed=true;document.addEventListener('pointerdown',()=>{retryArmed=false;route();},{once:true});}
+  });
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)dropFx();else route();});
+window.addEventListener('pagehide',dropFx);
+for(const ev of ['play','playing','seeked'])audio.addEventListener(ev,route);
+audio.addEventListener('pause',dropFx);
+audio.addEventListener('emptied',dropFx);
+audio.addEventListener('timeupdate',()=>{if(fxLive&&Math.abs(fx.currentTime-audio.currentTime)>.25){try{fx.currentTime=audio.currentTime;}catch{}}});
+fx.addEventListener('ended',()=>{if(fxLive)dropFx();});
+// Keep playing with the silent switch on and in the background (Safari 16.4+).
+try{if(navigator.audioSession)navigator.audioSession.type='playback';}catch{}
 function updateEQ() {
   $('enable').textContent=enabled?'Enabled':'Enable';
   $('enable').classList.toggle('active',enabled);
   filters.forEach((band,i)=>band.gain.value=enabled?Number($('band'+i).value):0);
+  if(context)route();
 }
 frequencies.forEach((hz,i)=>{
   const label=el('label'),slider=el('input'),value=el('span','0 dB');
@@ -443,6 +485,7 @@ function openPanel(name) {
   }
   if(panel==='lyrics') loadLyrics();
   if(panel) $('extras').scrollIntoView({block:'start'});
+  if(context)route();
   draw();
 }
 for(const b of $('extras').children) b.onclick=()=>openPanel(b.dataset.panel);
@@ -608,7 +651,7 @@ function recoverAudio(){
   const t=current();
   if(!t||!wantPlay||(!audio.error&&audio.readyState>=3&&!audio.paused))return;
   const at=resumeAt||audio.currentTime||0;
-  audio.src='audio/'+t.id;
+  audio.src=srcFor(t.id);
   audio.addEventListener('loadedmetadata',()=>{try{audio.currentTime=at;}catch{}},{once:true});
   resume();
 }

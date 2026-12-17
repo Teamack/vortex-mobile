@@ -39,6 +39,29 @@
   }
   navigator.storage?.persist?.().catch(() => {});
 
+  // Songs play from blob URLs made straight from IndexedDB, not through the service
+  // worker: iOS can freeze the worker while the screen is off, which cut playback.
+  const blobs = new Map(), urls = new Map();
+  try {
+    const db = await VortexDB.open();
+    await new Promise((ok, fail) => {
+      const req = db.transaction('audio').objectStore('audio').openCursor();
+      req.onsuccess = () => { const c = req.result; if (!c) return ok(); blobs.set(c.key, c.value); c.continue(); };
+      req.onerror = () => fail(req.error);
+    });
+  } catch {}
+  function audioUrl(id) {
+    if (urls.has(id)) return urls.get(id);
+    const blob = blobs.get(id);
+    if (!blob) return null;
+    const url = URL.createObjectURL(blob);
+    urls.set(id, url);
+    return url;
+  }
+  function forget(ids) {
+    for (const id of ids) { if (urls.has(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id); blobs.delete(id); }
+  }
+
   const toast = msg => window.app?.toast ? window.app.toast(msg) : say(msg);
   const sizeText = n => n > 1e9 ? (n / 1e9).toFixed(2) + ' GB' : (n / 1e6).toFixed(0) + ' MB';
   const base = name => name.replace(/\.[^.]+$/, '').toLowerCase();
@@ -102,6 +125,7 @@
         };
         const lyr = lyrics.get(base(file.name)) || (tags.lyrics ? { format: /^\s*\[\d{1,3}:\d{2}/m.test(tags.lyrics) ? 'lrc' : 'txt', text: tags.lyrics } : null);
         await VortexDB.addTrack(meta, blob, art, lyr);
+        blobs.set(id, blob);
         existing.add(id); added++;
       } catch (e) {
         failed.push(file.name);
@@ -126,7 +150,9 @@
   document.body.append(picker);
 
   window.vortexLocal = {
-    remove: ids => VortexDB.remove(ids),
+    remove: ids => VortexDB.remove(ids).then(() => forget(ids)),
+    audioUrl,
+    prefetch: ids => ids.forEach(audioUrl),
     importFiles
   };
   boot();

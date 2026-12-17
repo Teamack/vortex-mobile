@@ -2,7 +2,7 @@
 /* VORTEX standalone service worker: keeps the app working offline and answers
    the player's data routes from the phone's own storage (no PC needed). */
 importScripts('db.js');
-const VERSION = "3203a4543f8f";
+const VERSION = "dc7aa2b9fbbb";
 const SHELL = ["./","index.html","phone.css","phone.js","scenes.js","timed.js","music-motion.js","db.js","tags.js","local.js","icon.ico","icon.png","manifest.webmanifest"];
 const CACHE = 'vortex-shell-' + VERSION;
 const DATA = /^(library|collections|action|pair|(audio|art|lyrics|download)\/[\w-]+)$/;
