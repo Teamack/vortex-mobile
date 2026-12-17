@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0a0f"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="VORTEX"><title>VORTEX</title>
+<link rel="icon" href="icon.ico"><link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icon.png"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="mobile-web-app-capable" content="yes"><link rel="stylesheet" href="phone.css"></head>
+<body>
+<header><img src="icon.ico" alt="">VORTEX <small id="status">Starting</small><button id="drive">Drive</button><button id="refresh" aria-label="Refresh library">↻</button></header>
+<main>
+<section id="library">
+<input id="search" type="search" placeholder="Search title, artist, album, genre, year…" aria-label="Search library">
+<nav id="views"></nav>
+<div class="line"><button id="back" hidden aria-label="Back">‹</button><h1 id="heading">All Tracks</h1><small id="count"></small><a id="bundle" hidden download>Save ZIP</a></div>
+<div class="line" id="tools"><button id="all" class="accent">▶ Play</button><button id="mix">Shuffle</button><button id="allPC" title="Play this list on the PC">▶ PC</button>
+<select id="sort" aria-label="Sort tracks"><option value="">Default order</option><option value="added">Added</option><option value="title">Title</option><option value="artist">Artist</option><option value="album">Album</option><option value="year">Year</option><option value="duration">Time</option><option value="bpm">BPM</option></select>
+<button id="direction" aria-label="Reverse order">↓</button></div>
+<div id="tracks"></div>
+</section>
+<section id="now" hidden>
+<div class="line"><h1>Now Playing</h1><button id="details">•••</button></div>
+<img id="cover" src="icon.ico" alt="">
+<div class="line"><div class="info"><h2 id="title"></h2><p id="artist"></p></div><button id="heart" aria-label="Favorite">♡</button></div>
+<input id="seek" aria-label="Seek" type="range" min="0" max="1000" value="0">
+<div class="line times"><span id="elapsed">0:00</span><span id="duration">0:00</span></div>
+<div class="line controls"><button id="shuffle">Shuffle</button><button id="prev" aria-label="Previous">❙◀</button><button id="play" aria-label="Play">▶</button><button id="next" aria-label="Next">▶❙</button><button id="repeat">Repeat</button></div>
+<div class="line"><button id="mute">Mute</button><input id="volume" type="range" min="0" max="100" value="100" aria-label="Volume"></div>
+<nav id="extras"><button data-panel="eq">Equalizer</button><button data-panel="vizPanel">Visualizer</button><button data-panel="lyrics">Lyrics</button></nav>
+<div id="eq" hidden><div class="line"><h2>Equalizer</h2><button id="enable">Enable</button><button id="flat">Flat</button></div><div id="bands"></div></div>
+<div id="vizPanel" hidden><div class="line"><select id="mode" aria-label="Scene"><option value="horizon">Event Horizon</option><option value="tunnel">Neon Tunnel</option><option value="aurora">Aurora</option><option value="plasma">Plasma Core</option><option value="road">Neon Highway</option><option value="bloom">Fractal Bloom</option><option value="nebula">Nebula</option><option value="chrome">Liquid Chrome</option><option value="cathedral">Cyber Cathedral</option><option value="bars">Bars</option></select><button id="expandViz">Fullscreen</button><button class="panel-close" aria-label="Close">×</button></div><canvas id="scene"></canvas><canvas id="bars" hidden></canvas></div>
+<div id="lyrics" hidden></div>
+</section>
+<section id="remote" hidden>
+  <div class="line"><h1>PC Remote</h1><small id="pcLink"></small></div>
+  <img id="pcArt" alt="" src="icon.ico">
+  <h2 id="pcTitle">Checking playback…</h2><p id="pcArtist"></p>
+  <input id="pcSeek" aria-label="Desktop position" type="range" min="0" max="1000" value="0">
+  <div class="line times"><span id="pcElapsed">0:00</span><span id="pcTotal">0:00</span></div>
+  <div class="line controls"><button id="pcShuffle" aria-label="Shuffle">⤮</button><button id="pcPrev" aria-label="Previous">⏮</button><button class="accent" id="pcPlay" aria-label="Play">▶</button><button id="pcNext" aria-label="Next">⏭</button><button id="pcRepeat" aria-label="Repeat">↻</button></div>
+  <div class="line"><button id="pcMute" aria-label="Mute">🔊</button><input id="pcLevel" aria-label="PC volume" type="range" min="0" max="100"></div>
+  <div class="line"><button id="take">Continue on iPhone</button><button id="send">Move my song to PC</button></div>
+  <h3>Equalizer</h3>
+  <div class="line"><button id="pcEq">EQ off</button><select id="pcPreset" aria-label="EQ preset"><option value="">Preset…</option></select></div>
+  <h3>Visualizer</h3>
+  <div class="line"><button id="pcViz">Show on PC</button><select id="pcVizMode" aria-label="Visualizer style"></select></div>
+  <div class="line"><h3>PC queue</h3><button id="pcClear">Clear</button></div>
+  <div id="pcQueue"></div>
+  <h3>Up next from the list</h3>
+  <div id="pcUpcoming"></div>
+</section>
+<section id="queue" hidden><div class="line"><h1>Queue</h1><button id="clear">Clear upcoming</button></div><div id="upcoming"></div></section>
+</main>
+<footer><div id="mini" hidden><button id="open" class="track"></button><button id="miniPlay" aria-label="Play">▶</button><button id="skip" aria-label="Next">▶❙</button></div>
+<nav id="tabs"><button data-page="library" class="active">Library</button><button data-page="now">Now Playing</button><button data-page="queue">Queue</button><button data-page="remote">Desktop</button></nav></footer>
+<dialog><div class="line"><h2 id="name"></h2><button id="close" aria-label="Close">×</button></div><p id="meta"></p><div id="actions"></div></dialog>
+<output hidden></output><audio preload="none"></audio>
+<script src="timed.js"></script><script src="scenes.js"></script><script src="db.js"></script><script src="tags.js"></script><script src="local.js"></script>
+</body></html>
