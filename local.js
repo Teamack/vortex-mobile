@@ -14,6 +14,9 @@
     document.body.append(s);
   }
 
+  const hosted = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+  if (hosted) document.getElementById('openInSafari')?.remove();
+  else return say('Open the web address');
   if (!('serviceWorker' in navigator) || !window.indexedDB) {
     say('Unsupported');
     document.getElementById('tracks').textContent = 'Open this page in Safari on iOS 16 or later.';
