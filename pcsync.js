@@ -40,18 +40,26 @@
     sheet.replaceChildren(head('Scan the PC code'), video, status, btn('Type it instead', () => { stopScan(); pairForm(); }));
     try {
       await loadScript('jsqr.js');
-      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+      if (!sheet.open || !video.isConnected) return;
+      const camera = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+      if (!sheet.open || !video.isConnected) { camera.getTracks().forEach(t => t.stop()); return; }
+      stream = camera;
     } catch (e) {
       status.textContent = e && e.name === 'NotAllowedError' ? 'Camera access is off for VORTEX. Allow it in Settings, or type the code instead.' : (e.message || 'The camera isn’t available. Type the code instead.');
       return;
     }
     video.srcObject = stream;
-    await video.play().catch(() => {});
+    try { await video.play(); } catch {
+      if (stream === video.srcObject) stopScan();
+      status.textContent = 'Camera playback failed. Type the code instead.';
+      return;
+    }
+    if (stream !== video.srcObject) return;
     const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
     scanning = true;
     let last = 0;
     const tick = async now => {
-      if (!scanning) return;
+      if (!scanning || stream !== video.srcObject) return;
       if (now - last > 150 && video.videoWidth) {
         last = now;
         const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
@@ -122,14 +130,15 @@
     }
     // Already on the iPhone: downloaded before, or the same song imported from Files.
     const have = new Set(local.filter(t => !t.pending).map(t => t.id));
-    const sameSong = new Set(local.map(t => [t.title, t.artist, t.album].join('|').toLowerCase()));
+    const sameSong = new Set(local.filter(t => !t.pending || api().link() && window.vortexLocal.stateOf(t) === 'downloading').map(t => [t.title, t.artist, t.album].join('|').toLowerCase()));
     const isNew = r => !have.has(api().localId(r.id)) && !sameSong.has([r.title, r.artist, r.album].join('|').toLowerCase());
     const tracks = data.tracks || [], byId = new Map(tracks.map(t => [t.id, t]));
     const fresh = tracks.filter(isNew);
     const queue = async (list, label, playlist) => {
       const todo = list.filter(isNew);
       if (!todo.length && !playlist) return toast('Already on your iPhone.');
-      await api().queue(playlist ? list : todo, playlist);
+      try { await api().queue(playlist ? list : todo, playlist); }
+      catch (e) { return toast('Could not queue songs. ' + e.message); }
       sheet.close();
       toast(todo.length ? 'Downloading ' + todo.length + ' song' + (todo.length === 1 ? '' : 's') + (label ? ' · ' + label : '') + '. Keep listening; they appear as they land.' : 'Playlist updated.');
     };
@@ -141,10 +150,11 @@
       queue(fresh, 'everything');
     }, 'accent');
     everything.disabled = !fresh.length;
-    const row = (title, sub, count, fn) => {
+    const row = (title, sub, count, fn, playlist = false) => {
       const r = el('div', null, 'row');
       const info = el('span', null, 'track'); const s = el('span'); s.append(el('b', title), el('small', sub)); info.append(s);
-      const b = btn(count ? '↓ ' + count : '✓', fn); b.disabled = !count; b.setAttribute('aria-label', 'Download ' + title);
+      const b = btn(count ? '↓ ' + count : '✓', fn); b.disabled = !count && !playlist;
+      if (!count && playlist) b.textContent = 'Save playlist'; b.setAttribute('aria-label', 'Download ' + title);
       r.append(info, b); return r;
     };
     let limit = 80;
@@ -155,7 +165,7 @@
       const rows = [];
       if (!term) for (const p of data.playlists || []) {
         const items = p.trackIds.map(id => byId.get(id)).filter(Boolean);
-        if (items.length) rows.push(row('♫ ' + p.name, 'Playlist · ' + items.length + ' songs', items.filter(isNew).length, () => queue(items, p.name, p.name)));
+        if (items.length) rows.push(row('♫ ' + p.name, 'Playlist · ' + items.length + ' songs', items.filter(isNew).length, () => queue(items, p.name, p.name), true));
       }
       const albums = new Map();
       for (const t of tracks) if (match(t)) {

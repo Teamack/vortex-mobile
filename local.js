@@ -27,10 +27,10 @@
   }
   try {
     const reg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
-    const hadController = !!navigator.serviceWorker.controller;
+    let hadController = !!navigator.serviceWorker.controller;
     document.addEventListener('visibilitychange', () => { if (!document.hidden && !importing) reg.update().catch(() => {}); });
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController) return; // first install, handled below
+      if (!hadController) { hadController = true; return; } // first install, handled below
       // Never reload in the middle of an import or a song: that is what made VORTEX
       // "forget" an import after the screen went dark and an update arrived.
       const audio = document.querySelector('audio');
@@ -85,7 +85,7 @@
     return url;
   }
   function forget(ids) {
-    for (const id of ids) { if (urls.has(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id); blobs.delete(id); picked.delete(id); remoteIds?.delete(id); extIds?.delete(id); }
+    for (const id of ids) { if (urls.has(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id); blobs.delete(id); finished.delete(id); lostIds.delete(id); picked.delete(id); remoteIds?.delete(id); extIds?.delete(id); }
     queue = queue.filter(id => !ids.includes(id));
     updateBar();
   }
@@ -165,9 +165,20 @@
   const extIds = new Map(), sources = {};
   let needsAuth = null; // kind waiting for a sign-in tap
   const lyricsByName = new Map();
+  let staging = 0, writes = Promise.resolve();
+  function stage(fn) {
+    return (...args) => {
+      staging++; updateBar();
+      const task = writes.then(() => fn(...args));
+      writes = task.catch(() => {});
+      return task.finally(() => { staging--; updateBar(); });
+    };
+  }
   function updateBar() {
-    importing = running || picked.size > 0 || ((remoteIds?.size > 0 || extIds?.size > 0) && !paused);
+    const wasBusy = importing;
+    importing = staging > 0 || running || picked.size > 0 || ((remoteIds?.size > 0 || extIds?.size > 0) && !paused);
     window.vortexImporting = importing;
+    if (wasBusy && !importing) window.dispatchEvent(new Event('vortex-import-done'));
     const left = queue.length, waiting = lostIds.size;
     const show = !barHidden && (running || left > 0 || waiting > 0);
     bar.hidden = !show;
@@ -244,7 +255,7 @@
     let duration = await VortexTags.readDuration(file);
     if (!duration) {
       const d = await probe(file);
-      if (d < 0) return 'unplayable';
+      if (d < 0) { await file.slice(0, 1).arrayBuffer(); return 'unplayable'; }
       duration = d;
     }
     const tags = await VortexTags.readTags(file);
@@ -259,7 +270,7 @@
       year: tags.year || '', track: (tags.track || '').split('/')[0], disc: (tags.disc || '').split('/')[0],
       codec: ext.toUpperCase(), bitrate: duration > 0 ? Math.round(file.size * 8 / duration / 1000) : '', art: !!art
     }, tags.extra);
-    if (cur?.edited) {
+    if (cur?.edited && !cur.pendingChanges) {
       // You edited it while it was waiting: your changes win over the file's tags.
       for (const k of ['title', 'artist', 'albumArtist', 'album', 'genre', 'year', 'track', 'disc', 'bpm', 'comment']) if (k in cur) meta[k] = cur[k];
       meta = { ...meta, tags: { ...meta.tags, ...(cur.tags || {}) }, edited: true };
@@ -267,7 +278,7 @@
     for (const k of ['plays', 'lastPlayed']) if (cur && k in cur) meta[k] = cur[k];
     if (cur?.art) meta.art = true; // a cover you set while waiting
     const lyr = lyricsByName.get(base(file.name)) || (tags.lyrics ? { format: /^\s*\[\d{1,3}:\d{2}/m.test(tags.lyrics) ? 'lrc' : 'txt', text: tags.lyrics } : null);
-    await store(meta, file, type, cur?.art ? null : art, lyr);
+    if (!await store(meta, file, type, cur?.art ? null : art, lyr)) return 'gone';
     return 'ok';
   }
 
@@ -278,6 +289,7 @@
     let r;
     try { r = await fetch(pcLink.base + path, { ...options, cache: 'no-store', headers: { ...(options.headers || {}), Authorization: 'Bearer ' + pcLink.token } }); }
     catch { throw pcError('Offline', 'Can’t reach the PC'); }
+    if (r.status >= 500 || r.status === 408 || r.status === 429) throw pcError('Offline', 'PC unavailable');
     if (r.status === 401) throw pcError('Unpaired', 'The PC no longer knows this iPhone. Pair again.');
     if (!r.ok) throw pcError('PCError', 'The PC answered ' + r.status);
     return r;
@@ -299,31 +311,39 @@
     return pcLink;
   }
   async function pcUnlink() {
+    clearTimeout(pcRetry); pcWaiting = false;
     pcLink = null; await VortexDB.put('meta', null, 'pcLink').catch(() => {});
     for (const [id] of remoteIds) { lostIds.add(id); queue = queue.filter(q => q !== id); }
-    remoteIds.clear(); updateBar();
+    remoteIds.clear(); updateBar(); refresh();
   }
   const pcLibrary = async () => (await pcFetch('/library')).json();
   const localId = rid => 'r' + String(rid).replace(/[^\w-]/g, '');
   // Queue PC songs: they are listed at once with their real titles, then download in turn.
   async function queueRemote(tracks, playlistName) {
     const known = new Map((await VortexDB.all('tracks').catch(() => [])).map(t => [t.id, t]));
-    const fresh = [], ids = [];
+    const songKey = t => [t.title, t.artist, t.album].join('|').toLowerCase();
+    const local = new Map([...known.values()].filter(t => !t.pending && !t.remote).map(t => [songKey(t), t.id]));
+    const fresh = [], ids = [], pending = new Map();
     for (const r of tracks) {
       const id = localId(r.id), have = known.get(id);
+      if (playlistName && !have && local.has(songKey(r))) { ids.push(local.get(songKey(r))); continue; }
       ids.push(id);
       if (have && !have.pending) continue;
       if (!have) fresh.push({ id, file: (r.title || r.id) + '', size: 0, added: Date.now(), duration: r.duration || 0, pending: true, remote: r.id,
         title: r.title || 'Untitled', artist: r.artist || 'Unknown Artist', album: r.album || 'Unknown Album', albumArtist: r.albumArtist || '',
         genre: r.genre || '', year: r.year ? String(r.year) : '', track: r.track ? String(r.track) : '', disc: r.disc ? String(r.disc) : '',
         bpm: r.bpm ? String(r.bpm) : '', codec: r.codec || '', bitrate: r.bitrate || '', art: false });
-      if (!remoteIds.has(id)) { remoteIds.set(id, r.id); lostIds.delete(id); queue.push(id); total++; }
+      if (!remoteIds.has(id)) pending.set(id, r.id);
     }
     if (fresh.length) await VortexDB.putTracks(fresh);
-    if (playlistName) await VortexDB.upsertPlaylist(playlistName, ids).catch(() => {});
+    for (const [id, rid] of pending) {
+      remoteIds.set(id, rid); lostIds.delete(id); queue.push(id); total++;
+    }
+    const playlist = playlistName && VortexDB.upsertPlaylist(playlistName, ids);
     barHidden = false; paused = false; updateBar(); refresh();
     work();
-    return { queued: fresh.length || ids.filter(id => remoteIds.has(id)).length, have: ids.length - ids.filter(id => remoteIds.has(id)).length };
+    if (playlist) { await playlist; refresh(); }
+    return { queued: pending.size, have: ids.length - pending.size };
   }
   async function copyRemote(id, rid) {
     const cur = await VortexDB.get('tracks', id).catch(() => null);
@@ -341,8 +361,8 @@
     let meta = { ...cur, size: blob.size, duration: duration || 0, art: !!art || !!cur.art,
       bitrate: cur.bitrate || (duration > 0 ? Math.round(blob.size * 8 / duration / 1000) : '') };
     delete meta.pending;
-    if (fields && !cur.edited) meta = VortexDB.withDesktopFields(meta, fields);
-    await VortexDB.addTrack(meta, blob, cur.art ? null : art, lyr);
+    if (fields && (!cur.edited || cur.pendingChanges)) meta = VortexDB.withDesktopFields(meta, fields);
+    if (remoteIds.get(id) !== rid || !await VortexDB.addTrack(meta, blob, cur.art ? null : art, lyr)) return 'gone';
     return 'ok';
   }
 
@@ -350,7 +370,7 @@
   async function queueExternal(kind, items) {
     const known = await VortexDB.all('tracks').catch(() => []);
     const byId = new Map(known.map(t => [t.id, t])), byFile = new Set(known.filter(t => !t.pending).map(t => t.file + '|' + t.size));
-    const fresh = [];
+    const fresh = [], pending = new Map();
     let queued = 0, have = 0;
     for (const it of items) {
       const cur = byId.get(it.id);
@@ -361,9 +381,12 @@
           title: g.title || it.name, artist: g.artist || 'Unknown Artist', album: it.album || 'Unknown Album', albumArtist: '', genre: '',
           year: '', track: '', disc: '', codec: ext.toUpperCase(), bitrate: '', art: false });
       }
-      if (!extIds.has(it.id)) { extIds.set(it.id, { kind, ref: it.ref, name: it.name, size: it.size || 0 }); lostIds.delete(it.id); queue.push(it.id); total++; queued++; }
+      if (!extIds.has(it.id)) pending.set(it.id, { kind, ref: it.ref, name: it.name, size: it.size || 0 });
     }
     if (fresh.length) await VortexDB.putTracks(fresh);
+    for (const [id, item] of pending) {
+      extIds.set(id, item); lostIds.delete(id); queue.push(id); total++; queued++;
+    }
     if (queued) { barHidden = false; paused = false; needsAuth = null; updateBar(); refresh(); work(); }
     return { queued, have };
   }
@@ -371,11 +394,12 @@
   // The queue: one song at a time in the background, as fast as storage allows.
   async function work() {
     if (running) return;
+    clearTimeout(pcRetry); pcWaiting = false;
     running = true; updateBar(); await stayAwake();
     let lastRefresh = Date.now(), quota = false;
     try {
       while (queue.length && !paused) {
-        const id = queue[0], file = picked.get(id), rid = remoteIds.get(id), ext = extIds.get(id);
+        const id = picked.size ? queue.find(q => picked.has(q)) || queue[0] : queue[0], file = picked.get(id), rid = remoteIds.get(id), ext = extIds.get(id);
         if (!file && !rid && !ext) { queue.shift(); continue; }
         try {
           if (ext) {
@@ -384,7 +408,7 @@
             const got = await src.fetch(ext);
             const r = await copyOne(id, got);
             if (r === 'unplayable') { failed.push(ext.name); await VortexDB.remove([id]).catch(() => {}); forget([id]); }
-            else { copied++; finished.add(id); window.dispatchEvent(new CustomEvent('vortex-track-ready', { detail: id })); }
+            else if (r === 'ok') { copied++; finished.add(id); window.dispatchEvent(new CustomEvent('vortex-track-ready', { detail: id })); }
             extIds.delete(id); pcWaiting = false;
           } else if (rid) {
             const r = await copyRemote(id, rid);
@@ -393,27 +417,34 @@
           } else {
             const r = await copyOne(id, file);
             if (r === 'unplayable') { failed.push(file.name); await VortexDB.remove([id]).catch(() => {}); forget([id]); }
-            else { copied++; blobs.delete(id); finished.add(id); window.dispatchEvent(new CustomEvent('vortex-track-ready', { detail: id })); } // next play reads the stored copy
+            else if (r === 'ok') {
+              copied++;
+              const url = urls.get(id), player = document.querySelector('audio');
+              if (url && player?.src === url) player.addEventListener('emptied', () => URL.revokeObjectURL(url), { once: true });
+              else if (url) URL.revokeObjectURL(url);
+              urls.delete(id); blobs.delete(id); picked.delete(id);
+              finished.add(id); window.dispatchEvent(new CustomEvent('vortex-track-ready', { detail: id }));
+            }
             picked.delete(id);
           }
         } catch (e) {
-          if (e && e.name === 'QuotaExceededError') { quota = true; break; }
+          if (e && e.name === 'QuotaExceededError') { quota = true; paused = true; break; }
           if (ext && e && e.name === 'NeedsAuth') { needsAuth = ext.kind; barHidden = false; updateBar(); break; }
           if (ext && e && e.name === 'Gone') { failed.push(ext.name); extIds.delete(id); await VortexDB.remove([id]).catch(() => {}); forget([id]); continue; }
           if ((rid || ext) && e && (e.name === 'Offline' || e.name === 'TypeError')) {
             // PC asleep, VORTEX closed there, or Tailscale off: wait and try again by itself.
+            if (picked.size) continue;
             pcWaiting = true; updateBar();
             clearTimeout(pcRetry); pcRetry = setTimeout(() => { pcWaiting = false; work(); }, 15000);
             break;
           }
-          if (rid && e && e.name === 'Unpaired') { await pcUnlink(); toast('The PC no longer knows this iPhone. Import → From my PC to pair again.'); break; }
+          if (rid && e && e.name === 'Unpaired') { await pcUnlink(); toast('The PC no longer knows this iPhone. Import → From my PC to pair again.'); continue; }
           if (rid) { failed.push(id); remoteIds.delete(id); await VortexDB.remove([id]).catch(() => {}); forget([id]); continue; } // gone from the PC
           if (ext) { failed.push(ext.name); extIds.delete(id); await VortexDB.remove([id]).catch(() => {}); forget([id]); continue; }
           if (lostFile(e)) {
-            // iOS took the picked files back: everything still queued now needs re-picking.
-            for (const q of queue) { lostIds.add(q); picked.delete(q); }
-            queue = [];
-            break;
+            // A lost picker handle says nothing about other files or PC downloads.
+            forget([id]); lostIds.add(id); updateBar();
+            continue;
           }
           failed.push(file.name); picked.delete(id);
           await VortexDB.remove([id]).catch(() => {}); forget([id]);
@@ -425,19 +456,20 @@
       }
     } finally {
       running = false; await sleepOk(); updateBar();
-      if (!picked.size) window.dispatchEvent(new Event('vortex-import-done'));
     }
     refresh();
-    if (paused || pcWaiting || needsAuth) return;
+    if (running || (paused && !quota) || pcWaiting || needsAuth) return;
     if (quota) return toast('iPhone storage is full for VORTEX. ' + queue.length + ' songs were not copied.');
     if (lostIds.size) return toast('iOS took back the picked files. ' + lostIds.size + ' songs still need them: tap Pick files.');
     const { used } = await VortexDB.usage().catch(() => ({ used: 0 }));
+    if (running || queue.length) return;
     if (copied || failed.length) toast('Added ' + copied + ' songs' + (failed.length ? ', ' + failed.length + ' couldn’t be added' : '') + (used ? ' · ' + sizeText(used) + ' used' : ''));
     copied = 0; failed = []; total = 0; barHidden = false;
   }
 
   // Picking songs: list them all at once, then copy in the background.
-  async function importFiles(files) {
+  const importFiles = stage(addFiles);
+  async function addFiles(files) {
     files = [...files];
     const audio = files.filter(f => AUDIO.test(f.name) || f.type.startsWith('audio/'));
     const lyricFiles = files.filter(f => LYRICS.test(f.name));
@@ -447,13 +479,13 @@
     if (!audio.length) return toast(lyricFiles.length ? 'Pick lyrics together with their songs.' : 'No music files selected.');
     const known = await VortexDB.all('tracks').catch(() => []);
     const byFile = new Map(known.map(t => [t.file + '|' + t.size, t]));
-    const fresh = [];
+    const fresh = [], pending = new Map();
     let skipped = 0, queued = 0;
     for (const file of audio) {
       const have = byFile.get(file.name + '|' + file.size);
       if (have && !have.pending) { skipped++; continue; } // already copied
       const id = have?.id || await quickId(file);
-      if (picked.has(id)) continue; // already in the queue
+      if (picked.has(id) || pending.has(id) || extIds.has(id) || remoteIds.has(id)) continue; // already in the queue
       if (!have) {
         const g = guess(file.name), ext = file.name.split('.').pop().toLowerCase();
         fresh.push({ id, file: file.name, size: file.size, added: Date.now(), duration: 0, pending: true,
@@ -461,9 +493,12 @@
           year: '', track: '', disc: '', codec: ext.toUpperCase(), bitrate: '', art: false });
         byFile.set(file.name + '|' + file.size, fresh[fresh.length - 1]);
       }
-      picked.set(id, file); lostIds.delete(id); queue.push(id); queued++;
+      pending.set(id, file);
     }
     if (fresh.length) await VortexDB.putTracks(fresh);
+    for (const [id, file] of pending) {
+      picked.set(id, file); lostIds.delete(id); queue.push(id); queued++;
+    }
     total += queued; barHidden = false;
     updateBar(); refresh();
     if (!queued) return toast(skipped ? 'All ' + skipped + ' songs are already in VORTEX.' : 'Nothing new to add.');
@@ -500,12 +535,11 @@
     hurry: t => { if (remoteIds.has(t?.id) || extIds.has(t?.id)) { bump(t.id); if (pcWaiting) { clearTimeout(pcRetry); pcWaiting = false; } work(); return true; } return false; },
     // Cloud folders (drive.js).
     registerSource: (kind, src) => { sources[kind] = src; if ([...extIds.values()].some(x => x.kind === kind)) setTimeout(work, 500); },
-    queueExternal,
-    pc: { pair: pcPair, unlink: pcUnlink, library: pcLibrary, queue: queueRemote, link: () => pcLink, localId },
+    queueExternal: stage(queueExternal),
+    pc: { pair: pcPair, unlink: pcUnlink, library: pcLibrary, queue: stage(queueRemote), link: () => pcLink, localId },
     importFiles,
     importing: () => importing
   };
-  boot();
   warm();
   await VortexDB.put('meta', null, 'importSession').catch(() => {}); // older builds' marker
   pcLink = await VortexDB.get('meta', 'pcLink').catch(() => null) || null;
@@ -518,10 +552,11 @@
     else lostIds.add(t.id);
   }
   updateBar();
+  boot();
   if (queue.length) setTimeout(work, 1500);
   // Build number at the bottom of the library, so it's easy to tell which version is running.
   const build = document.createElement('p');
   build.id = 'build'; build.style.cssText = 'text-align:center;margin:28px 0 8px;font-size:12px';
-  build.textContent = 'VORTEX for iPhone · build 64f564c6222c';
+  build.textContent = 'VORTEX for iPhone · build aa45f7c0fb11';
   document.getElementById('library').append(build);
 })();

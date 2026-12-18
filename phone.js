@@ -71,14 +71,19 @@ function sync(payload) {
   }).catch(()=>toast('Could not sync. Check your connection.'));
   return pending;
 }
+let loadVersion=0;
 async function load() {
+  const version=++loadVersion;
   try {
     const code = location.hash.slice(1);
     history.replaceState(null,'',location.pathname);
     if (code) await fetch('pair',{method:'POST',headers:{'X-Pair':code}});
     await pending;
     const data = await request('library');
+    if(version!==loadVersion)return;
     ({tracks,favorites,playlists,recent}=data);
+    const old=byId;
+    tracks=tracks.map(t=>old.has(t.id)?Object.assign(old.get(t.id),{pending:false},t):t);
     byId = new Map(tracks.map(t=>[t.id,t]));
     online();
     render();
@@ -344,7 +349,7 @@ async function editInfo(list) {
       if(f.type==='list')changes[key]=now.split(';').map(s=>s.trim()).filter(Boolean);
       else if(f.type==='number'||f.type==='float'){
         if(now!==''&&!Number.isFinite(Number(now)))return toast(f.label+' must be a number.');
-        changes[key]=now===''?0:Number(now);
+        changes[key]=now===''?(f.type==='float'?'':0):Number(now);
       }
       else changes[key]=f.type==='multiline'?input.value:now;
     }
@@ -414,6 +419,7 @@ function show(name) {
   if(page==='queue') renderQueue();
   if(page==='library') render();
   main.scrollTop=page==='library'?scroll:0;
+  if(context)route();
   draw();
 }
 for(const tab of $('tabs').children) tab.onclick=()=>show(tab.dataset.page);
@@ -427,10 +433,11 @@ function mix(items) {
 }
 function start(i,random) {
   if(!visible.length) return;
-  queue=visible.slice();shuffle=random;queueLimit=60;
-  original=queue.slice();
-  if(random) mix(queue);
-  playAt(i);
+  const items=visible.slice(), order=items.slice();
+  if(random) mix(items);
+  playAt(i,0,()=>{
+    queue=items;original=order;shuffle=random;queueLimit=60;
+  },items);
 }
 $('all').onclick=()=>start(0,false);
 $('mix').onclick=()=>start(0,true);
@@ -444,26 +451,29 @@ $('details').onclick=()=>menu(current());
 {const edit=button('✎',()=>editInfo(current()));edit.id='editNow';edit.setAttribute('aria-label','Edit track info');$('heart').before(edit);}
 let waitingFor=null;
 window.addEventListener('vortex-track-ready',e=>{
-  if(e.detail!==waitingFor)return;
+  if(e.detail!==waitingFor?.id)return;
+  const {items,commit,offset}=waitingFor;
   waitingFor=null;
-  const i=queue.findIndex(t=>t.id===e.detail);
-  if(i>=0&&(audio.paused||!current()))playAt(i);
+  const i=items.findIndex(t=>t.id===e.detail);
+  if(i>=0)playAt(i,offset,commit,items);
 });
-function playAt(i,offset=0) {
-  if(!queue[i]) return;
-  if(!playable(queue[i])&&window.vortexLocal?.hurry?.(queue[i])){
+function playAt(i,offset=0,commit=null,items=queue) {
+  if(!items[i]) return;
+  waitingFor=null;
+  if(!playable(items[i])&&window.vortexLocal?.hurry?.(items[i])){
     // Still downloading from the PC: fetch it next and start it the moment it lands.
-    waitingFor=queue[i].id;
-    toast('Downloading “'+queue[i].title+'” first. It starts as soon as it’s on your iPhone.');
+    waitingFor={id:items[i].id,items,commit,offset};
+    toast('Downloading “'+items[i].title+'” first. It starts as soon as it’s on your iPhone.');
     return;
   }
-  if(!playable(queue[i])){
+  if(!playable(items[i])){
     // Waiting for its file (iOS closed VORTEX mid-import): skip ahead instead of stalling.
-    const j=queue.findIndex((t,k)=>k>i&&playable(t));
-    toast('“'+queue[i].title+'” still needs its file. Tap Import and pick it again.');
-    if(j>=0)playAt(j);
+    const j=items.findIndex((t,k)=>k>i&&(playable(t)||window.vortexLocal?.stateOf(t)==='downloading'));
+    toast('“'+items[i].title+'” still needs its file. Tap Import and pick it again.');
+    if(j>=0)playAt(j,0,commit,items);
     return;
   }
+  commit?.();lockArt=null;
   index=i;
   const t=current();
   played=false;resumeAt=offset||null;
@@ -500,7 +510,7 @@ function resume() {
   context?.resume().catch(()=>{});
   audio.play().catch(e=>{if(e.name!=='AbortError') toast('Tap play or check the connection and format.');});
 }
-function toggle() { if(audio.paused) resume(); else audio.pause(); }
+function toggle() { waitingFor=null; if(audio.paused) resume(); else audio.pause(); }
 $('play').onclick=$('miniPlay').onclick=toggle;
 function next(auto=false) {
   if(!queue.length) return;
@@ -510,7 +520,7 @@ function next(auto=false) {
 }
 $('next').onclick=$('skip').onclick=()=>next();
 $('prev').onclick=()=>{if(audio.currentTime>3)audio.currentTime=0;else playAt((index-1+queue.length)%queue.length);};
-audio.onended=()=>next(true);
+audio.onended=()=>{if(!waitingFor || window.vortexLocal?.stateOf(waitingFor.items.find(t=>t.id===waitingFor.id))!=='downloading')next(true);};
 // Songs whose length could not be read at import get it the first time they load.
 audio.addEventListener('loadedmetadata',()=>{
   const t=current(),d=audio.duration;
@@ -599,7 +609,7 @@ const fx=new Audio();fx.preload='auto';
 let fxLive=false, userMuted=false, retryArmed=false;
 // The visualizer normally needs no mirror at all (see "Visualizer analysis" below); it only
 // falls back to listening to one for songs it cannot analyse ahead of time.
-const vizNeedsLive=()=>panel==='vizPanel'&&vizLive.has(current()?.id);
+const vizNeedsLive=()=>page==='now'&&panel==='vizPanel'&&vizLive.has(current()?.id);
 const wantFx=()=>!!context&&!document.hidden&&(enabled||vizNeedsLive())&&!!current()&&!audio.paused;
 /* When the mirror is used for the visualizer it only LISTENS (output gain 0): what you hear
    stays the plain <audio> element. Only the EQ makes the mirror audible. */
@@ -683,12 +693,15 @@ async function analyze(t){
   const Off=window.OfflineAudioContext||window.webkitOfflineAudioContext;
   const seconds=t.duration>0?t.duration:(current()?.id===t.id&&audio.duration>0&&Number.isFinite(audio.duration)?audio.duration:0);
   // Very long mixes would need too much memory to decode on a phone: those use live analysis.
-  if(!Off||!(seconds>0)||seconds>1200)throw Error('live');
+  if(!Off||!(seconds>0)||seconds>900||t.size>64e6)throw Error('live');
   const rate=Math.max(8000,Math.min(22050,Math.floor(80e6/(seconds*2*4))));
   const res=await fetch(srcFor(t.id));
   if(!res.ok)throw Error('fetch');
+  if(Number(res.headers.get('content-length'))>64e6){res.body?.cancel();throw Error('live');}
   const encoded=await res.arrayBuffer();
-  const buf=await new Promise((ok,fail)=>{const p=new Off(1,1,rate).decodeAudioData(encoded,ok,fail);if(p&&p.catch)p.catch(fail);});
+  if(current()?.id!==t.id)throw SKIPPED;
+  if(encoded.byteLength>64e6)throw Error('live');
+  const buf=await new Promise((ok,fail)=>{const p=new Off(1,1,rate).decodeAudioData(encoded,ok,fail);p?.then?.(ok,fail);});
   const chans=[];for(let c=0;c<buf.numberOfChannels;c++)chans.push(buf.getChannelData(c));
   const len=buf.length,sr=buf.sampleRate,dur=len/sr;
   const fps=Math.max(20,Math.min(60,Math.floor(60000/dur))), hop=sr/fps, frames=Math.max(1,Math.floor(len/hop));
@@ -724,7 +737,7 @@ function vizSource(t){
     },e=>{
       if(e===SKIPPED)return;
       vizLive.add(t.id);
-      try{effects();}catch{}
+      if(vizNeedsLive())try{effects();}catch{}
     }).finally(()=>{vizPending.delete(t.id);draw();});
     vizPending.set(t.id,job);vizChain=job;
   }
@@ -741,7 +754,7 @@ function vizFrame(env,time){
 }
 let vizErrors=0, lastDraw=0, lastLevels={time:0,bass:0,mid:0,high:0,hit:0};
 function snapshotViz(){
-  if(panel!=='vizPanel'||!current())return null;
+  if(page!=='now'||panel!=='vizPanel'||!current())return null;
   try{
     // Render a fresh frame and copy it in the same task, before WebGL clears its buffer.
     const scene=window.vortexScenes($('mode').value,lastLevels);
@@ -773,12 +786,13 @@ function draw() {
   if(panel!=='vizPanel'||page!=='now'||document.hidden)return;
   const now=performance.now();
   // ~60 fps cap: ProMotion screens would otherwise render 120 heavy frames a second.
-  if(now-lastDraw>=15){
+  if(audio.paused||now-lastDraw>=15){
     lastDraw=now;
     try{
       const src=vizSource(current());
       let hz=43;
       if(src&&src!=='live'){vizFrame(src,audio.currentTime);hz=src.hz;}
+      else if(src==='live'&&!context){effects();motionBins.fill(-200);bins.fill(0);}
       else if(src==='live'&&analyser&&fxLive){
         analyser.getByteFrequencyData(bins);
         analyser.getFloatFrequencyData(motionBins);

@@ -29,8 +29,10 @@
     const db = await open();
     const t = db.transaction(stores, mode);
     const finished = new Promise((ok, fail) => { t.oncomplete = ok; t.onerror = t.onabort = () => fail(t.error); });
-    const result = await fn(...[].concat(stores).map(s => t.objectStore(s)));
-    await finished;
+    const [result] = await Promise.all([Promise.resolve().then(() => fn(...[].concat(stores).map(s => t.objectStore(s)))).catch(e => {
+      try { t.abort(); } catch {}
+      throw e;
+    }), finished]);
     return result;
   }
   const get = (store, key) => tx(store, 'readonly', s => done(s.get(key)));
@@ -44,11 +46,23 @@
   }
 
   async function addTrack(meta, audioBlob, artBlob, lyrics) {
-    await tx(['tracks', 'audio', 'art', 'lyrics'], 'readwrite', (tracks, audio, art, lyr) => {
+    return tx(['tracks', 'audio', 'art', 'lyrics'], 'readwrite', async (tracks, audio, art, lyr) => {
+      const cur = await done(tracks.get(meta.id));
+      if (!cur?.pending) return false;
+      if (cur.pendingChanges) {
+        meta = applyFields(meta, cur.pendingChanges);
+        if ('lyrics' in cur.pendingChanges) lyrics = null;
+        meta.edited = true;
+      }
+      delete meta.pendingChanges;
+      if (cur.art) { meta.art = true; artBlob = null; }
+      if (!meta.duration && cur.duration) meta.duration = cur.duration;
+      for (const k of ['plays', 'lastPlayed']) if (k in cur) meta[k] = cur[k];
       tracks.put(meta);
       audio.put(audioBlob, meta.id);
       if (artBlob) art.put(artBlob, meta.id);
       if (lyrics) lyr.put(lyrics, meta.id);
+      return true;
     });
   }
   // Songs listed at once when a folder is picked; their audio is copied in afterwards.
@@ -192,21 +206,32 @@
     }
     return { ...meta, tags };
   }
-  async function edit(id, changes) {
-    const t = await get('tracks', id);
-    if (!t) return { status: 404 };
-    if (!changes || typeof changes !== 'object' || Array.isArray(changes)) return { status: 400 };
-    const c = {};
-    try { for (const [k, v] of Object.entries(changes)) { const f = FIELD.get(k); if (!f) throw 0; c[k] = clean(f, v); } }
-    catch { return { status: 400 }; }
-    const next = { ...applyFields(t, c), edited: true }; // a background import won't overwrite this
-    await put('tracks', next);
-    if ('lyrics' in c) {
-      const text = c.lyrics;
-      if (text.trim()) await put('lyrics', { format: /^\s*\[\d{1,3}:\d{2}/m.test(text) ? 'lrc' : 'txt', text }, id);
-      else await tx('lyrics', 'readwrite', s => done(s.delete(id)));
-    }
-    return { status: 200, body: { ok: true, track: next } };
+  // Read and write together so an older placeholder cannot replace a completed copy.
+  function updateTrack(id, change) {
+    return tx(['tracks', 'lyrics', 'art'], 'readwrite', async (tracks, lyrics, art) => {
+      const t = await done(tracks.get(id));
+      if (!t) return { status: 404 };
+      const next = change(t, lyrics, art);
+      if (!next) return { status: 400 };
+      tracks.put(next);
+      return { status: 200, body: { ok: true, track: next, art: !!next.art } };
+    });
+  }
+  function edit(id, changes) {
+    return updateTrack(id, (t, lyrics) => {
+      if (!changes || typeof changes !== 'object' || Array.isArray(changes)) return null;
+      const c = {};
+      try { for (const [k, v] of Object.entries(changes)) { const f = FIELD.get(k); if (!f) throw 0; c[k] = clean(f, v); } }
+      catch { return null; }
+      const next = { ...applyFields(t, c), edited: true }; // a background import won't overwrite this
+      if (t.pending) next.pendingChanges = { ...t.pendingChanges, ...c };
+      if ('lyrics' in c) {
+        const text = c.lyrics;
+        if (text.trim()) lyrics.put({ format: /^\s*\[\d{1,3}:\d{2}/m.test(text) ? 'lrc' : 'txt', text }, id);
+        else lyrics.delete(id);
+      }
+      return next;
+    });
   }
   // Cleaned editor fields → the track: shown fields on the track itself, the rest in t.tags.
   function applyFields(t, c) {
@@ -247,11 +272,10 @@
     await put('meta', playlists, 'playlists');
   }
   async function cover(id, blob) {
-    const t = await get('tracks', id);
-    if (!t) return { status: 404 };
-    await put('art', blob, id);
-    await put('tracks', { ...t, art: true });
-    return { status: 200, body: { ok: true, art: true } };
+    return updateTrack(id, (t, lyrics, art) => {
+      art.put(blob, id);
+      return { ...t, art: true };
+    });
   }
 
   // Same membership rules as the PC server's /action.
@@ -269,10 +293,10 @@
       // Filled in on first play when the file's headers did not say how long it is.
       const d = Number(seconds);
       if (!(d > 0 && d < 360000)) return { status: 400 };
-      if (!(track.duration > 0)) await put('tracks', { ...track, duration: d, bitrate: track.bitrate || Math.round(track.size * 8 / d / 1000) });
+      await updateTrack(id, t => t.duration > 0 ? t : { ...t, duration: d, bitrate: t.bitrate || Math.round(t.size * 8 / d / 1000) });
     } else if (action === 'played') {
       await put('meta', [id, ...recent.filter(x => x !== id)].slice(0, 100), 'recent');
-      await put('tracks', { ...track, plays: (track.plays || 0) + 1, lastPlayed: Date.now() });
+      await updateTrack(id, t => ({ ...t, plays: (t.plays || 0) + 1, lastPlayed: Date.now() }));
     } else if (action === 'create') {
       if (typeof name !== 'string' || !name.trim() || name.length > 80) return { status: 400 };
       playlists.push({ id: 'pl_' + Math.random().toString(36).slice(2, 12), name: name.trim(), trackIds: [id] });
