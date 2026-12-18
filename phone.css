@@ -77,10 +77,13 @@ output{position:fixed;bottom:calc(140px + env(safe-area-inset-bottom));align-sel
 .editor .cover{display:flex;gap:12px;align-items:center;margin:10px 0}.editor .cover img{width:84px;height:84px;object-fit:cover;border-radius:10px;background:var(--raised)}
 .editor .bar{position:sticky;bottom:-20px;background:#161620;padding:12px 0;display:flex;gap:8px}.editor .bar button{flex:1}
 
-#importing{position:fixed;inset:auto 12px calc(150px + env(safe-area-inset-bottom));margin:auto;max-width:520px;z-index:10;background:#161620;border:1px solid #00f0ff44;border-radius:18px;padding:16px;box-shadow:0 18px 40px #000c;display:grid;gap:8px}
-#importing .what{color:#e8e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:0}
-#importing progress{width:100%;height:8px;accent-color:var(--accent)}
+#importing{position:fixed;left:12px;right:12px;bottom:calc(122px + env(safe-area-inset-bottom));margin:auto;max-width:520px;z-index:10;background:#161620f2;border:1px solid #00f0ff44;border-radius:16px;padding:10px 14px;box-shadow:0 14px 34px #000c;display:grid;gap:6px;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+#importing .top{display:flex;align-items:center;gap:8px}#importing .top b{flex:1;font-size:14px}
+#importing .hide{background:none;min-height:32px;min-width:32px;padding:0}
+#importing progress{width:100%;height:6px;accent-color:var(--accent)}
 #importing .hint{font-size:12px;margin:0}
+#importing .acts{display:flex;gap:8px}#importing .acts button{flex:1;min-height:36px}
+.track.waiting{opacity:.5}
 
 /* Track editing: select mode and editor states */
 #tools{flex-wrap:wrap}
@@ -91,3 +94,12 @@ output{position:fixed;bottom:calc(140px + env(safe-area-inset-bottom));align-sel
 .editor label.mixed span{color:#ffb86b}
 .editor label.changed span{color:var(--accent)}
 .editor input::placeholder,.editor textarea::placeholder{color:#8a8aa5}
+
+/* Import chooser and From my PC */
+.sync .choice{display:block;width:100%;text-align:left;margin:10px 0;min-height:56px;padding:0 16px;background:#ffffff0d;font-size:16px}
+.sync .steps{color:var(--dim);font-size:13px;padding-left:20px;margin:8px 0;display:grid;gap:4px}
+.sync>.accent{width:100%;margin:10px 0}
+.sync input[type=search]{border:1px solid var(--line);border-radius:22px;padding:0 16px;margin:6px 0}
+.synclist .row{gap:8px}.synclist .row button{flex:none;min-width:64px;background:#00f0ff14;color:var(--accent)}
+.synclist .row button:disabled{background:none;color:var(--dim)}
+.synclist .track span{display:block;min-width:0}

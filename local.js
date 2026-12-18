@@ -68,7 +68,8 @@
   // Songs play from blob URLs made straight from IndexedDB, not through the service
   // worker: iOS can freeze the worker while the screen is off, which cut playback.
   // Blob handles load in the background so a large library never holds up startup.
-  const blobs = new Map(), urls = new Map(), loading = new Map();
+  // Songs still in the import queue play straight from the file that was picked.
+  const blobs = new Map(), urls = new Map(), loading = new Map(), picked = new Map(), finished = new Set();
   function load(id) {
     if (blobs.has(id)) return Promise.resolve(blobs.get(id));
     if (!loading.has(id)) loading.set(id, VortexDB.audioBlob(id).then(b => { loading.delete(id); if (b) blobs.set(id, b); return b; }));
@@ -76,14 +77,17 @@
   }
   function audioUrl(id) {
     if (urls.has(id)) return urls.get(id);
-    const blob = blobs.get(id);
+    const blob = blobs.get(id) || picked.get(id);
     if (!blob) { load(id); return null; } // phone.js falls back to the service-worker route
+    if (picked.has(id)) bump(id); // you want it now: copy it next
     const url = URL.createObjectURL(blob);
     urls.set(id, url);
     return url;
   }
   function forget(ids) {
-    for (const id of ids) { if (urls.has(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id); blobs.delete(id); }
+    for (const id of ids) { if (urls.has(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id); blobs.delete(id); picked.delete(id); remoteIds?.delete(id); }
+    queue = queue.filter(id => !ids.includes(id));
+    updateBar();
   }
   async function warm() {
     try {
@@ -100,16 +104,14 @@
   const sizeText = n => n > 1e9 ? (n / 1e9).toFixed(2) + ' GB' : (n / 1e6).toFixed(0) + ' MB';
   const base = name => name.replace(/\.[^.]+$/, '').toLowerCase();
   const pause = ms => new Promise(ok => setTimeout(ok, ms));
+  const refresh = () => document.getElementById('refresh').click();
   // A picked file that iOS took back (screen locked, app suspended, iCloud evicted it).
   const lostFile = e => e && ['NotReadableError', 'NotFoundError', 'NotAllowedError'].includes(e.name);
 
-  async function fingerprint(file) {
-    const head = await file.slice(0, 262144).arrayBuffer();
-    const sizeBytes = new TextEncoder().encode(file.size + ':' + file.name);
-    const buf = new Uint8Array(sizeBytes.length + head.byteLength);
-    buf.set(sizeBytes); buf.set(new Uint8Array(head), sizeBytes.length);
-    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
-    return 'p' + [...digest.slice(0, 10)].map(b => b.toString(16).padStart(2, '0')).join('');
+  // Instant id from name and size, so a picked folder lists at once without reading any file.
+  async function quickId(file) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(file.size + ':' + file.name)));
+    return 'q' + [...digest.slice(0, 10)].map(b => b.toString(16).padStart(2, '0')).join('');
   }
 
   // Fallback only, for files whose headers gave no duration: ask the phone's decoder,
@@ -130,6 +132,7 @@
   const tester = document.createElement('audio');
   const NEEDS_CHECK = { ogg: 'audio/ogg; codecs="vorbis"', oga: 'audio/ogg; codecs="vorbis"', opus: 'audio/ogg; codecs="opus"', webm: 'audio/webm' };
   const unplayable = ext => NEEDS_CHECK[ext] && !tester.canPlayType(NEEDS_CHECK[ext]) && !(ext === 'opus' && tester.canPlayType('audio/webm; codecs="opus"'));
+  const TYPES = { mp3: 'audio/mpeg', m4a: 'audio/mp4', m4b: 'audio/mp4', mp4: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac', wav: 'audio/wav', aif: 'audio/aiff', aiff: 'audio/aiff', aifc: 'audio/aiff', caf: 'audio/x-caf', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', webm: 'audio/webm' };
 
   function guess(name) {
     const stem = name.replace(/\.[^.]+$/, '').replace(/^\d+[\s.\-_]+/, '');
@@ -137,25 +140,68 @@
     return parts.length > 1 ? { artist: parts[0].trim(), title: parts.slice(1).join(' - ').trim() } : { title: stem.trim() };
   }
 
-  // --- Keep the screen awake and show progress while importing -----------------
+  // --- Keep the screen awake while the queue runs --------------------------------
   let wakeLock = null;
   async function stayAwake() {
     try { if (navigator.wakeLock && !document.hidden && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } } catch {}
   }
-  document.addEventListener('visibilitychange', () => { if (importing && !document.hidden) stayAwake(); });
-  const sheet = document.createElement('div');
-  sheet.id = 'importing'; sheet.hidden = true; sheet.setAttribute('role', 'status');
-  sheet.innerHTML = '<b>Importing</b><p class="what"></p><progress max="1" value="0"></progress><p class="hint">Keep VORTEX open until this finishes. If the screen locks or you switch apps, iOS can stop the import; anything already added stays.</p><button type="button">Stop</button>';
-  const sheetWhat = sheet.querySelector('.what'), sheetBar = sheet.querySelector('progress');
-  let stopRequested = false;
-  sheet.querySelector('button').onclick = () => { stopRequested = true; sheetWhat.textContent = 'Stopping after this song…'; };
-  document.body.append(sheet);
+  async function sleepOk() { try { await wakeLock?.release(); } catch {} wakeLock = null; }
 
-  // Remember an import in progress, so a reload can say what happened instead of starting blank.
-  const session = {
-    save: s => VortexDB.put('meta', s, 'importSession').catch(() => {}),
-    read: () => VortexDB.get('meta', 'importSession').catch(() => null)
+  // --- Progress bar: small, out of the way; the library stays usable -------------
+  const bar = document.createElement('div');
+  bar.id = 'importing'; bar.hidden = true; bar.setAttribute('role', 'status');
+  bar.innerHTML = '<div class="top"><b></b><button type="button" class="hide" aria-label="Hide">⌄</button></div><progress max="1" value="0"></progress>' +
+    '<p class="hint"></p><div class="acts"><button type="button" class="pause"></button><button type="button" class="drop">Remove unfinished</button><button type="button" class="pick">Pick files</button></div>';
+  const $b = sel => bar.querySelector(sel);
+  document.body.append(bar);
+  let queue = [], running = false, paused = false, total = 0, copied = 0, failed = [], lostIds = new Set(), barHidden = false;
+  // Songs queued from the PC (Import → From my PC): local id → PC id. They need no picked file,
+  // so they resume by themselves after iOS closes VORTEX.
+  const remoteIds = new Map();
+  let pcLink = null, pcWaiting = false, pcRetry = null;
+  const lyricsByName = new Map();
+  function updateBar() {
+    importing = running || picked.size > 0 || (remoteIds?.size > 0 && !paused);
+    window.vortexImporting = importing;
+    const left = queue.length, waiting = lostIds.size;
+    const show = !barHidden && (running || left > 0 || waiting > 0);
+    bar.hidden = !show;
+    importBtn.textContent = left ? '＋ ' + (total - left) + '/' + total : '＋ Import';
+    if (!show) return;
+    if (left || running) {
+      const fromPC = queue.some(id => remoteIds.has(id));
+      $b('b').textContent = (paused ? 'Paused · ' : pcWaiting ? 'Waiting for your PC · ' : fromPC ? 'Downloading from PC · ' : 'Copying into VORTEX · ') + Math.min(total, total - left) + ' of ' + total;
+      $b('progress').value = total ? (total - left) / total : 0;
+      $b('progress').hidden = false;
+      $b('.hint').textContent = pcWaiting ? 'Can’t reach the PC. Keep Tailscale on here and VORTEX running on the PC; downloads continue by themselves.' :
+        fromPC ? 'Browse and play while this runs. If iOS closes VORTEX, downloads pick up again next time you open it.' :
+        'You can browse and play while this runs, even songs still waiting. Keep VORTEX open: if iOS closes it, the rest wait for you to pick them again.';
+      $b('.pause').hidden = false; $b('.pause').textContent = paused ? 'Resume' : pcWaiting ? 'Retry now' : 'Pause';
+      $b('.drop').hidden = $b('.pick').hidden = true;
+    } else {
+      $b('b').textContent = waiting + ' song' + (waiting === 1 ? '' : 's') + ' still need their file';
+      $b('progress').hidden = true;
+      $b('.hint').textContent = 'iOS closed VORTEX before they were copied. Pick the same songs again and only these finish; the rest are skipped.';
+      $b('.pause').hidden = true; $b('.drop').hidden = $b('.pick').hidden = false;
+    }
+  }
+  $b('.hide').onclick = () => { barHidden = true; updateBar(); };
+  $b('.pause').onclick = () => {
+    if (pcWaiting && !paused) { clearTimeout(pcRetry); pcWaiting = false; work(); return updateBar(); }
+    paused = !paused; if (!paused) work(); updateBar();
   };
+  $b('.pick').onclick = () => picker.click();
+  $b('.drop').onclick = async () => {
+    if (!confirm('Remove the ' + lostIds.size + ' unfinished songs from VORTEX?')) return;
+    const ids = [...lostIds]; lostIds.clear();
+    await VortexDB.remove(ids).catch(() => {}); forget(ids); updateBar(); refresh();
+  };
+  document.addEventListener('visibilitychange', () => { if (running && !document.hidden) stayAwake(); });
+
+  function bump(id) {
+    const i = queue.indexOf(id);
+    if (i > 0) { queue.splice(i, 1); queue.unshift(id); }
+  }
 
   async function store(meta, file, type, art, lyr) {
     const blob = file.type ? file : new Blob([file], { type });
@@ -170,86 +216,205 @@
     }
   }
 
+  // Copy one queued song into storage: real length, tags, cover, lyrics.
+  async function copyOne(id, file) {
+    const ext = file.name.split('.').pop().toLowerCase();
+    if (unplayable(ext)) return 'unplayable';
+    let duration = await VortexTags.readDuration(file);
+    if (!duration) {
+      const d = await probe(file);
+      if (d < 0) return 'unplayable';
+      duration = d;
+    }
+    const tags = await VortexTags.readTags(file);
+    const g = guess(file.name);
+    const type = file.type || TYPES[ext] || 'audio/mpeg';
+    const art = tags.picture?.data?.length ? new Blob([tags.picture.data], { type: tags.picture.type }) : null;
+    const cur = await VortexDB.get('tracks', id).catch(() => null);
+    let meta = VortexDB.withFileTags({
+      id, file: file.name, size: file.size, added: cur?.added || Date.now(), duration: duration || 0,
+      title: tags.title || g.title || file.name, artist: tags.artist || g.artist || 'Unknown Artist',
+      album: tags.album || 'Unknown Album', albumArtist: tags.albumArtist || '', genre: tags.genre || '',
+      year: tags.year || '', track: (tags.track || '').split('/')[0], disc: (tags.disc || '').split('/')[0],
+      codec: ext.toUpperCase(), bitrate: duration > 0 ? Math.round(file.size * 8 / duration / 1000) : '', art: !!art
+    }, tags.extra);
+    if (cur?.edited) {
+      // You edited it while it was waiting: your changes win over the file's tags.
+      for (const k of ['title', 'artist', 'albumArtist', 'album', 'genre', 'year', 'track', 'disc', 'bpm', 'comment']) if (k in cur) meta[k] = cur[k];
+      meta = { ...meta, tags: { ...meta.tags, ...(cur.tags || {}) }, edited: true };
+    }
+    for (const k of ['plays', 'lastPlayed']) if (cur && k in cur) meta[k] = cur[k];
+    if (cur?.art) meta.art = true; // a cover you set while waiting
+    const lyr = lyricsByName.get(base(file.name)) || (tags.lyrics ? { format: /^\s*\[\d{1,3}:\d{2}/m.test(tags.lyrics) ? 'lrc' : 'txt', text: tags.lyrics } : null);
+    await store(meta, file, type, cur?.art ? null : art, lyr);
+    return 'ok';
+  }
+
+  // --- From my PC ----------------------------------------------------------------
+  const pcError = (name, message) => Object.assign(Error(message), { name });
+  async function pcFetch(path, options = {}) {
+    if (!pcLink) throw pcError('Unpaired', 'Not linked to a PC');
+    let r;
+    try { r = await fetch(pcLink.base + path, { ...options, cache: 'no-store', headers: { ...(options.headers || {}), Authorization: 'Bearer ' + pcLink.token } }); }
+    catch { throw pcError('Offline', 'Can’t reach the PC'); }
+    if (r.status === 401) throw pcError('Unpaired', 'The PC no longer knows this iPhone. Pair again.');
+    if (!r.ok) throw pcError('PCError', 'The PC answered ' + r.status);
+    return r;
+  }
+  const pcHost = address => String(address || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase();
+  async function pcPair(address, code) {
+    const host = pcHost(address);
+    if (!/^[a-z0-9.-]+(:\d+)?$/.test(host)) throw Error('Enter the PC address shown in VORTEX on the PC.');
+    // Always https (Tailscale serve); plain http only for a PC server on this same device (testing).
+    const base = (/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host) ? 'http://' : 'https://') + host;
+    let r;
+    try { r = await fetch(base + '/pair', { method: 'POST', headers: { 'X-Pair': String(code || '').trim() }, cache: 'no-store' }); }
+    catch { throw Error('Can’t reach ' + host + '. Is Tailscale on here, VORTEX sharing on the PC, and “tailscale serve” set up?'); }
+    if (r.status === 403) throw Error('That code didn’t work. Codes last two minutes and work once: make a new one on the PC.');
+    if (!r.ok) throw Error('The PC answered ' + r.status + '.');
+    const { token, name } = await r.json();
+    pcLink = { base, token, name: name || host, paired: Date.now() };
+    await VortexDB.put('meta', pcLink, 'pcLink');
+    return pcLink;
+  }
+  async function pcUnlink() {
+    pcLink = null; await VortexDB.put('meta', null, 'pcLink').catch(() => {});
+    for (const [id] of remoteIds) { lostIds.add(id); queue = queue.filter(q => q !== id); }
+    remoteIds.clear(); updateBar();
+  }
+  const pcLibrary = async () => (await pcFetch('/library')).json();
+  const localId = rid => 'r' + String(rid).replace(/[^\w-]/g, '');
+  // Queue PC songs: they are listed at once with their real titles, then download in turn.
+  async function queueRemote(tracks, playlistName) {
+    const known = new Map((await VortexDB.all('tracks').catch(() => [])).map(t => [t.id, t]));
+    const fresh = [], ids = [];
+    for (const r of tracks) {
+      const id = localId(r.id), have = known.get(id);
+      ids.push(id);
+      if (have && !have.pending) continue;
+      if (!have) fresh.push({ id, file: (r.title || r.id) + '', size: 0, added: Date.now(), duration: r.duration || 0, pending: true, remote: r.id,
+        title: r.title || 'Untitled', artist: r.artist || 'Unknown Artist', album: r.album || 'Unknown Album', albumArtist: r.albumArtist || '',
+        genre: r.genre || '', year: r.year ? String(r.year) : '', track: r.track ? String(r.track) : '', disc: r.disc ? String(r.disc) : '',
+        bpm: r.bpm ? String(r.bpm) : '', codec: r.codec || '', bitrate: r.bitrate || '', art: false });
+      if (!remoteIds.has(id)) { remoteIds.set(id, r.id); lostIds.delete(id); queue.push(id); total++; }
+    }
+    if (fresh.length) await VortexDB.putTracks(fresh);
+    if (playlistName) await VortexDB.upsertPlaylist(playlistName, ids).catch(() => {});
+    barHidden = false; paused = false; updateBar(); refresh();
+    work();
+    return { queued: fresh.length || ids.filter(id => remoteIds.has(id)).length, have: ids.length - ids.filter(id => remoteIds.has(id)).length };
+  }
+  async function copyRemote(id, rid) {
+    const cur = await VortexDB.get('tracks', id).catch(() => null);
+    if (!cur) return 'gone';
+    const res = await pcFetch('/audio/' + encodeURIComponent(rid));
+    const type = (res.headers.get('content-type') || 'audio/mpeg').split(';')[0];
+    let blob = await res.blob();
+    if (!blob.type) blob = new Blob([blob], { type });
+    let fields = null, art = null, lyr = null;
+    try { fields = (await (await pcFetch('/tags/' + encodeURIComponent(rid))).json()).fields; } catch (e) { if (e.name === 'Offline' || e.name === 'Unpaired') throw e; }
+    try { art = await (await pcFetch('/art/' + encodeURIComponent(rid))).blob(); if (!art.size) art = null; } catch (e) { if (e.name === 'Offline' || e.name === 'Unpaired') throw e; }
+    try { const l = await (await pcFetch('/lyrics/' + encodeURIComponent(rid))).json(); if (l && l.text) lyr = { format: l.format || 'lrc', text: l.text }; } catch (e) { if (e.name === 'Offline' || e.name === 'Unpaired') throw e; }
+    if (!lyr && fields?.lyrics) lyr = { format: /^\s*\[\d{1,3}:\d{2}/m.test(fields.lyrics) ? 'lrc' : 'txt', text: fields.lyrics };
+    const duration = cur.duration > 0 ? cur.duration : await VortexTags.readDuration(blob);
+    let meta = { ...cur, size: blob.size, duration: duration || 0, art: !!art || !!cur.art,
+      bitrate: cur.bitrate || (duration > 0 ? Math.round(blob.size * 8 / duration / 1000) : '') };
+    delete meta.pending;
+    if (fields && !cur.edited) meta = VortexDB.withDesktopFields(meta, fields);
+    await VortexDB.addTrack(meta, blob, cur.art ? null : art, lyr);
+    return 'ok';
+  }
+
+  // The queue: one song at a time in the background, as fast as storage allows.
+  async function work() {
+    if (running) return;
+    running = true; updateBar(); await stayAwake();
+    let lastRefresh = Date.now(), quota = false;
+    try {
+      while (queue.length && !paused) {
+        const id = queue[0], file = picked.get(id), rid = remoteIds.get(id);
+        if (!file && !rid) { queue.shift(); continue; }
+        try {
+          if (rid) {
+            const r = await copyRemote(id, rid);
+            if (r === 'ok') { copied++; finished.add(id); window.dispatchEvent(new CustomEvent('vortex-track-ready', { detail: id })); }
+            remoteIds.delete(id); pcWaiting = false;
+          } else {
+            const r = await copyOne(id, file);
+            if (r === 'unplayable') { failed.push(file.name); await VortexDB.remove([id]).catch(() => {}); forget([id]); }
+            else { copied++; blobs.delete(id); finished.add(id); window.dispatchEvent(new CustomEvent('vortex-track-ready', { detail: id })); } // next play reads the stored copy
+            picked.delete(id);
+          }
+        } catch (e) {
+          if (e && e.name === 'QuotaExceededError') { quota = true; break; }
+          if (rid && e && e.name === 'Offline') {
+            // PC asleep, VORTEX closed there, or Tailscale off: wait and try again by itself.
+            pcWaiting = true; updateBar();
+            clearTimeout(pcRetry); pcRetry = setTimeout(() => { pcWaiting = false; work(); }, 15000);
+            break;
+          }
+          if (rid && e && e.name === 'Unpaired') { await pcUnlink(); toast('The PC no longer knows this iPhone. Import → From my PC to pair again.'); break; }
+          if (rid) { failed.push(id); remoteIds.delete(id); await VortexDB.remove([id]).catch(() => {}); forget([id]); continue; } // gone from the PC
+          if (lostFile(e)) {
+            // iOS took the picked files back: everything still queued now needs re-picking.
+            for (const q of queue) { lostIds.add(q); picked.delete(q); }
+            queue = [];
+            break;
+          }
+          failed.push(file.name); picked.delete(id);
+          await VortexDB.remove([id]).catch(() => {}); forget([id]);
+        }
+        const at = queue.indexOf(id); if (at >= 0) queue.splice(at, 1);
+        updateBar();
+        if (Date.now() - lastRefresh > 5000) { lastRefresh = Date.now(); refresh(); }
+        await pause(0);
+      }
+    } finally {
+      running = false; await sleepOk(); updateBar();
+      if (!picked.size) window.dispatchEvent(new Event('vortex-import-done'));
+    }
+    refresh();
+    if (paused || pcWaiting) return;
+    if (quota) return toast('iPhone storage is full for VORTEX. ' + queue.length + ' songs were not copied.');
+    if (lostIds.size) return toast('iOS took back the picked files. ' + lostIds.size + ' songs still need them: tap Pick files.');
+    const { used } = await VortexDB.usage().catch(() => ({ used: 0 }));
+    if (copied || failed.length) toast('Added ' + copied + ' songs' + (failed.length ? ', ' + failed.length + ' couldn’t be added' : '') + (used ? ' · ' + sizeText(used) + ' used' : ''));
+    copied = 0; failed = []; total = 0; barHidden = false;
+  }
+
+  // Picking songs: list them all at once, then copy in the background.
   async function importFiles(files) {
-    if (importing) return toast('Already importing. Wait for it to finish or tap Stop.');
     files = [...files];
     const audio = files.filter(f => AUDIO.test(f.name) || f.type.startsWith('audio/'));
     const lyricFiles = files.filter(f => LYRICS.test(f.name));
-    if (!audio.length) return toast(lyricFiles.length ? 'Pick lyrics together with their songs.' : 'No music files selected.');
-    importing = true; stopRequested = false;
-    window.vortexImporting = true;
-    sheet.hidden = false; sheetBar.value = 0; sheetWhat.textContent = 'Preparing ' + audio.length + ' songs…';
-    await stayAwake();
-    let added = 0, skipped = 0, failed = [], lost = 0, done = 0, lastRefresh = Date.now();
-    const known = await VortexDB.all('tracks').catch(() => []);
-    const existing = new Set(known.map(t => t.id));
-    const sameFile = new Set(known.map(t => t.file + '|' + t.size));
-    const info = { total: audio.length, added: 0, started: Date.now() };
-    await session.save(info);
-    try {
-      const lyrics = new Map();
-      for (const f of lyricFiles) {
-        try { lyrics.set(base(f.name), { format: f.name.split('.').pop().toLowerCase(), text: await f.text() }); } catch {}
-      }
-      for (const file of audio) {
-        if (stopRequested) break;
-        done++;
-        sheetWhat.textContent = done + ' of ' + audio.length + ' · ' + file.name;
-        sheetBar.value = (done - 1) / audio.length;
-        await pause(0); // let the progress paint
-        // Re-picking the same folder: skip songs already here without reading them.
-        if (sameFile.has(file.name + '|' + file.size)) { skipped++; continue; }
-        try {
-          const id = await fingerprint(file);
-          if (existing.has(id)) { skipped++; continue; }
-          const ext = file.name.split('.').pop().toLowerCase();
-          if (unplayable(ext)) { failed.push(file.name); continue; }
-          let duration = await VortexTags.readDuration(file);
-          if (!duration) {
-            const d = await probe(file);
-            if (d < 0) { failed.push(file.name); continue; }
-            duration = d;
-          }
-          const tags = await VortexTags.readTags(file);
-          const g = guess(file.name);
-          const type = file.type || ({ mp3: 'audio/mpeg', m4a: 'audio/mp4', m4b: 'audio/mp4', mp4: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac', wav: 'audio/wav', aif: 'audio/aiff', aiff: 'audio/aiff', aifc: 'audio/aiff', caf: 'audio/x-caf', ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', webm: 'audio/webm' })[ext] || 'audio/mpeg';
-          const art = tags.picture?.data?.length ? new Blob([tags.picture.data], { type: tags.picture.type }) : null;
-          const meta = VortexDB.withFileTags({
-            id, file: file.name, size: file.size, added: Date.now(), duration: duration || 0,
-            title: tags.title || g.title || file.name, artist: tags.artist || g.artist || 'Unknown Artist',
-            album: tags.album || 'Unknown Album', albumArtist: tags.albumArtist || '', genre: tags.genre || '',
-            year: tags.year || '', track: (tags.track || '').split('/')[0], disc: (tags.disc || '').split('/')[0],
-            codec: ext.toUpperCase(), bitrate: duration > 0 ? Math.round(file.size * 8 / duration / 1000) : '', art: !!art
-          }, tags.extra);
-          const lyr = lyrics.get(base(file.name)) || (tags.lyrics ? { format: /^\s*\[\d{1,3}:\d{2}/m.test(tags.lyrics) ? 'lrc' : 'txt', text: tags.lyrics } : null);
-          await store(meta, file, type, art, lyr);
-          existing.add(id); sameFile.add(file.name + '|' + file.size); added++;
-          info.added = added; session.save(info);
-          // Show songs as they land, so progress is visible and nothing seems stuck.
-          if (Date.now() - lastRefresh > 4000) { lastRefresh = Date.now(); document.getElementById('refresh').click(); }
-        } catch (e) {
-          if (e && e.name === 'QuotaExceededError') { toast('iPhone storage is full for VORTEX.'); break; }
-          if (lostFile(e)) { lost = audio.length - done + 1; break; }
-          failed.push(file.name);
-        }
-      }
-    } finally {
-      importing = false; window.vortexImporting = false;
-      sheetBar.value = 1; sheet.hidden = true;
-      try { await wakeLock?.release(); } catch {}
-      wakeLock = null;
-      await VortexDB.put('meta', null, 'importSession').catch(() => {});
-      window.dispatchEvent(new Event('vortex-import-done'));
+    for (const f of lyricFiles) {
+      try { lyricsByName.set(base(f.name), { format: f.name.split('.').pop().toLowerCase(), text: await f.text() }); } catch {}
     }
-    const { used } = await VortexDB.usage().catch(() => ({ used: 0 }));
-    document.getElementById('refresh').click();
-    const parts = ['Added ' + added];
-    if (skipped) parts.push(skipped + ' already here');
-    if (failed.length) parts.push(failed.length + ' can’t play on iPhone');
-    let msg = parts.join(', ') + (used ? ' · ' + sizeText(used) + ' used' : '');
-    if (lost) msg = 'iOS took back access to ' + lost + ' songs (the screen locked or you left VORTEX). ' + msg + '. Tap Import and pick them again; songs already added are skipped.';
-    else if (stopRequested) msg = 'Stopped. ' + msg;
-    toast(msg);
+    if (!audio.length) return toast(lyricFiles.length ? 'Pick lyrics together with their songs.' : 'No music files selected.');
+    const known = await VortexDB.all('tracks').catch(() => []);
+    const byFile = new Map(known.map(t => [t.file + '|' + t.size, t]));
+    const fresh = [];
+    let skipped = 0, queued = 0;
+    for (const file of audio) {
+      const have = byFile.get(file.name + '|' + file.size);
+      if (have && !have.pending) { skipped++; continue; } // already copied
+      const id = have?.id || await quickId(file);
+      if (picked.has(id)) continue; // already in the queue
+      if (!have) {
+        const g = guess(file.name), ext = file.name.split('.').pop().toLowerCase();
+        fresh.push({ id, file: file.name, size: file.size, added: Date.now(), duration: 0, pending: true,
+          title: g.title || file.name, artist: g.artist || 'Unknown Artist', album: 'Unknown Album', albumArtist: '', genre: '',
+          year: '', track: '', disc: '', codec: ext.toUpperCase(), bitrate: '', art: false });
+        byFile.set(file.name + '|' + file.size, fresh[fresh.length - 1]);
+      }
+      picked.set(id, file); lostIds.delete(id); queue.push(id); queued++;
+    }
+    if (fresh.length) await VortexDB.putTracks(fresh);
+    total += queued; barHidden = false;
+    updateBar(); refresh();
+    if (!queued) return toast(skipped ? 'All ' + skipped + ' songs are already in VORTEX.' : 'Nothing new to add.');
+    toast(queued + ' songs added' + (skipped ? ' (' + skipped + ' already here)' : '') + '. They play now and copy into VORTEX in the background.');
+    paused = false; work();
   }
 
   // Header: Import button next to refresh.
@@ -263,28 +428,42 @@
   };
   const importBtn = Object.assign(document.createElement('button'), { textContent: '＋ Import', id: 'import' });
   importBtn.setAttribute('aria-label', 'Import music from Files');
-  importBtn.onclick = () => importing ? (sheet.hidden = false) : picker.click();
+  // Files or the PC: the chooser lives in pcsync.js.
+  importBtn.onclick = () => (queue.length || lostIds.size) && bar.hidden ? (barHidden = false, updateBar()) :
+    window.vortexSync ? window.vortexSync.chooser(() => picker.click()) : picker.click();
   document.getElementById('refresh').before(importBtn);
   document.body.append(picker);
 
   window.vortexLocal = {
-    remove: ids => VortexDB.remove(ids).then(() => forget(ids)),
+    remove: ids => VortexDB.remove(ids).then(() => { for (const id of ids) lostIds.delete(id); forget(ids); }),
     audioUrl,
-    prefetch: ids => ids.forEach(load),
+    prefetch: ids => ids.forEach(id => picked.has(id) ? bump(id) : load(id)),
+    // false for a song still waiting: for its file (iOS closed VORTEX) or its download from the PC.
+    playable: t => !t?.pending || picked.has(t.id) || blobs.has(t.id) || finished.has(t.id),
+    // '' | 'copying' | 'downloading' | 'needs-file'
+    stateOf: t => !t?.pending || finished.has(t.id) ? '' : picked.has(t.id) ? 'copying' : remoteIds.has(t.id) ? 'downloading' : 'needs-file',
+    // Move a waiting PC song to the front of the queue (you tapped it).
+    hurry: t => { if (remoteIds.has(t?.id)) { bump(t.id); if (pcWaiting) { clearTimeout(pcRetry); pcWaiting = false; } work(); return true; } return false; },
+    pc: { pair: pcPair, unlink: pcUnlink, library: pcLibrary, queue: queueRemote, link: () => pcLink, localId },
     importFiles,
     importing: () => importing
   };
   boot();
   warm();
-  // An import the page never finished (iOS reloaded VORTEX while the screen was dark).
-  const left = await session.read();
-  if (left && left.total) {
-    await VortexDB.put('meta', null, 'importSession').catch(() => {});
-    setTimeout(() => toast('The last import stopped after ' + left.added + ' of ' + left.total + ' songs, because iOS closed VORTEX in the background. Tap Import and pick the same songs: the ones already added are skipped.'), 1500);
+  await VortexDB.put('meta', null, 'importSession').catch(() => {}); // older builds' marker
+  pcLink = await VortexDB.get('meta', 'pcLink').catch(() => null) || null;
+  // Songs from an import iOS cut short: they are listed but have no audio yet. PC downloads
+  // simply carry on; picked files need picking again.
+  for (const t of await VortexDB.all('tracks').catch(() => [])) {
+    if (!t.pending) continue;
+    if (t.remote && pcLink) { remoteIds.set(t.id, t.remote); queue.push(t.id); total++; }
+    else lostIds.add(t.id);
   }
+  updateBar();
+  if (queue.length) setTimeout(work, 1500);
   // Build number at the bottom of the library, so it's easy to tell which version is running.
   const build = document.createElement('p');
   build.id = 'build'; build.style.cssText = 'text-align:center;margin:28px 0 8px;font-size:12px';
-  build.textContent = 'VORTEX for iPhone · build 6db325a347da';
+  build.textContent = 'VORTEX for iPhone · build e790e0d89802';
   document.getElementById('library').append(build);
 })();

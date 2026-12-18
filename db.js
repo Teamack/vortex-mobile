@@ -51,6 +51,8 @@
       if (lyrics) lyr.put(lyrics, meta.id);
     });
   }
+  // Songs listed at once when a folder is picked; their audio is copied in afterwards.
+  const putTracks = metas => tx('tracks', 'readwrite', s => { for (const m of metas) s.put(m); });
   // Stored audio for one song, or null. Blobs read back from IndexedDB are the phone's own
   // copy, so they keep working after the Files picker's temporary file is gone.
   const audioBlob = id => get('audio', id).catch(() => null);
@@ -197,6 +199,17 @@
     const c = {};
     try { for (const [k, v] of Object.entries(changes)) { const f = FIELD.get(k); if (!f) throw 0; c[k] = clean(f, v); } }
     catch { return { status: 400 }; }
+    const next = { ...applyFields(t, c), edited: true }; // a background import won't overwrite this
+    await put('tracks', next);
+    if ('lyrics' in c) {
+      const text = c.lyrics;
+      if (text.trim()) await put('lyrics', { format: /^\s*\[\d{1,3}:\d{2}/m.test(text) ? 'lrc' : 'txt', text }, id);
+      else await tx('lyrics', 'readwrite', s => done(s.delete(id)));
+    }
+    return { status: 200, body: { ok: true, track: next } };
+  }
+  // Cleaned editor fields → the track: shown fields on the track itself, the rest in t.tags.
+  function applyFields(t, c) {
     const next = { ...t, tags: { ...(t.tags || {}) } };
     const str = v => v === '' ? '' : String(v);
     for (const [k, v] of Object.entries(c)) {
@@ -212,13 +225,26 @@
       else if (k === 'comment') next.comment = v;
       else if (k !== 'lyrics') next.tags[k] = v;
     }
-    await put('tracks', next);
-    if ('lyrics' in c) {
-      const text = c.lyrics;
-      if (text.trim()) await put('lyrics', { format: /^\s*\[\d{1,3}:\d{2}/m.test(text) ? 'lrc' : 'txt', text }, id);
-      else await tx('lyrics', 'readwrite', s => done(s.delete(id)));
+    return next;
+  }
+  // A song downloaded from the PC: take every tag the desktop editor knows (your desktop
+  // edits included). Fields that don't validate are skipped rather than failing the song.
+  function withDesktopFields(meta, fields) {
+    const c = {};
+    for (const [k, v] of Object.entries(fields || {})) {
+      const f = FIELD.get(k); if (!f || k === 'lyrics') continue;
+      try { const x = clean(f, v); if (x !== '' && !(Array.isArray(x) && !x.length)) c[k] = x; } catch {}
     }
-    return { status: 200, body: { ok: true, track: next } };
+    return applyFields(meta, c);
+  }
+  // Keep a PC playlist on the phone too (matched by name), adding the downloaded songs.
+  async function upsertPlaylist(name, ids) {
+    if (typeof name !== 'string' || !name.trim() || !ids.length) return;
+    const playlists = (await get('meta', 'playlists')) || [];
+    let p = playlists.find(x => x.name === name.trim());
+    if (!p) playlists.push(p = { id: 'pl_' + Math.random().toString(36).slice(2, 12), name: name.trim().slice(0, 80), trackIds: [] });
+    for (const id of ids) if (!p.trackIds.includes(id)) p.trackIds.push(id);
+    await put('meta', playlists, 'playlists');
   }
   async function cover(id, blob) {
     const t = await get('tracks', id);
@@ -320,5 +346,5 @@
     return { used: est.usage || 0, quota: est.quota || 0 };
   }
 
-  root.VortexDB = { open, get, all, put, addTrack, withFileTags, audioBlob, remove, collections, action, handle, ranged, usage };
+  root.VortexDB = { open, get, all, put, putTracks, addTrack, withDesktopFields, upsertPlaylist, withFileTags, audioBlob, remove, collections, action, handle, ranged, usage };
 })(globalThis);

@@ -37,10 +37,15 @@ function image(t) {
   img.src = t.art ? artSrc(t.id) : 'icon.ico';
   return img;
 }
+// Standalone app: a song from an import still in progress, or one waiting for its file.
+const playable=t=>!window.vortexLocal?.playable||window.vortexLocal.playable(t);
 function describe(node,t) {
   const info = el('span');
-  info.append(el('b',t.title),el('small',t.artist+' · '+t.album));
+  const st=t.pending?(window.vortexLocal?.stateOf?.(t)??''):'';
+  const state={copying:' · Copying…',downloading:' · Downloading…','needs-file':' · Needs file: Import again'}[st]||'';
+  info.append(el('b',t.title),el('small',t.artist+' · '+t.album+state));
   node.replaceChildren(image(t),info);
+  node.classList.toggle('waiting',!!t.pending&&!playable(t));
 }
 const tailnet=/^100\./.test(location.hostname);
 // Standalone iPhone app: music lives on the phone, served by the service worker (web/local.js).
@@ -169,7 +174,7 @@ function render() {
     row.classList.toggle('selected',selecting&&selected.has(t.id));
     const options=button('•••',()=>menu(t));
     options.setAttribute('aria-label','Options for '+t.title);
-    row.append(track,el('time',time(t.duration)),options);
+    row.append(track,el('time',t.duration>0?time(t.duration):'–:––'),options);
     list.append(row);
   });
   more(list,visible.length);
@@ -437,8 +442,28 @@ function heart() {
 $('heart').onclick=()=>favorite(current());
 $('details').onclick=()=>menu(current());
 {const edit=button('✎',()=>editInfo(current()));edit.id='editNow';edit.setAttribute('aria-label','Edit track info');$('heart').before(edit);}
+let waitingFor=null;
+window.addEventListener('vortex-track-ready',e=>{
+  if(e.detail!==waitingFor)return;
+  waitingFor=null;
+  const i=queue.findIndex(t=>t.id===e.detail);
+  if(i>=0&&(audio.paused||!current()))playAt(i);
+});
 function playAt(i,offset=0) {
   if(!queue[i]) return;
+  if(!playable(queue[i])&&window.vortexLocal?.hurry?.(queue[i])){
+    // Still downloading from the PC: fetch it next and start it the moment it lands.
+    waitingFor=queue[i].id;
+    toast('Downloading “'+queue[i].title+'” first. It starts as soon as it’s on your iPhone.');
+    return;
+  }
+  if(!playable(queue[i])){
+    // Waiting for its file (iOS closed VORTEX mid-import): skip ahead instead of stalling.
+    const j=queue.findIndex((t,k)=>k>i&&playable(t));
+    toast('“'+queue[i].title+'” still needs its file. Tap Import and pick it again.');
+    if(j>=0)playAt(j);
+    return;
+  }
   index=i;
   const t=current();
   played=false;resumeAt=offset||null;
