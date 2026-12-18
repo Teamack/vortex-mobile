@@ -85,7 +85,7 @@
     return url;
   }
   function forget(ids) {
-    for (const id of ids) { if (urls.has(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id); blobs.delete(id); picked.delete(id); remoteIds?.delete(id); }
+    for (const id of ids) { if (urls.has(id)) URL.revokeObjectURL(urls.get(id)); urls.delete(id); blobs.delete(id); picked.delete(id); remoteIds?.delete(id); extIds?.delete(id); }
     queue = queue.filter(id => !ids.includes(id));
     updateBar();
   }
@@ -159,9 +159,14 @@
   // so they resume by themselves after iOS closes VORTEX.
   const remoteIds = new Map();
   let pcLink = null, pcWaiting = false, pcRetry = null;
+  // Cloud folders (Google Drive, drive.js): local id → {kind, ref, name, size}. Like PC songs they
+  // need no picked file, so the queue resumes after iOS closes VORTEX. A source registers
+  // fetch(item) → File and authorize() (needs a tap: sign-in popups require one).
+  const extIds = new Map(), sources = {};
+  let needsAuth = null; // kind waiting for a sign-in tap
   const lyricsByName = new Map();
   function updateBar() {
-    importing = running || picked.size > 0 || (remoteIds?.size > 0 && !paused);
+    importing = running || picked.size > 0 || ((remoteIds?.size > 0 || extIds?.size > 0) && !paused);
     window.vortexImporting = importing;
     const left = queue.length, waiting = lostIds.size;
     const show = !barHidden && (running || left > 0 || waiting > 0);
@@ -170,11 +175,20 @@
     if (!show) return;
     if (left || running) {
       const fromPC = queue.some(id => remoteIds.has(id));
-      $b('b').textContent = (paused ? 'Paused · ' : pcWaiting ? 'Waiting for your PC · ' : fromPC ? 'Downloading from PC · ' : 'Copying into VORTEX · ') + Math.min(total, total - left) + ' of ' + total;
+      const cloud = queue.map(id => extIds.get(id)).find(Boolean);
+      if (needsAuth) {
+        $b('b').textContent = 'Sign in to keep downloading · ' + Math.min(total, total - left) + ' of ' + total;
+        $b('progress').value = total ? (total - left) / total : 0; $b('progress').hidden = false;
+        $b('.hint').textContent = (sources[needsAuth]?.label || 'The cloud') + ' sign-in expired. Tap Continue to pick up where it stopped.';
+        $b('.pause').hidden = false; $b('.pause').textContent = 'Continue';
+        $b('.drop').hidden = $b('.pick').hidden = true;
+        return;
+      }
+      $b('b').textContent = (paused ? 'Paused · ' : pcWaiting ? (cloud && !fromPC ? 'Waiting for a connection · ' : 'Waiting for your PC · ') : fromPC ? 'Downloading from PC · ' : cloud ? 'Downloading from ' + (sources[cloud.kind]?.label || 'the cloud') + ' · ' : 'Copying into VORTEX · ') + Math.min(total, total - left) + ' of ' + total;
       $b('progress').value = total ? (total - left) / total : 0;
       $b('progress').hidden = false;
-      $b('.hint').textContent = pcWaiting ? 'Can’t reach the PC. Keep Tailscale on here and VORTEX running on the PC; downloads continue by themselves.' :
-        fromPC ? 'Browse and play while this runs. If iOS closes VORTEX, downloads pick up again next time you open it.' :
+      $b('.hint').textContent = pcWaiting ? (cloud && !fromPC ? 'No internet right now. Downloads continue by themselves when it’s back.' : 'Can’t reach the PC. Keep Tailscale on here and VORTEX running on the PC; downloads continue by themselves.') :
+        fromPC || cloud ? 'Browse and play while this runs. If iOS closes VORTEX, downloads pick up again next time you open it.' :
         'You can browse and play while this runs, even songs still waiting. Keep VORTEX open: if iOS closes it, the rest wait for you to pick them again.';
       $b('.pause').hidden = false; $b('.pause').textContent = paused ? 'Resume' : pcWaiting ? 'Retry now' : 'Pause';
       $b('.drop').hidden = $b('.pick').hidden = true;
@@ -187,6 +201,13 @@
   }
   $b('.hide').onclick = () => { barHidden = true; updateBar(); };
   $b('.pause').onclick = () => {
+    if (needsAuth) {
+      // Must run inside this tap: the sign-in popup is blocked otherwise.
+      const kind = needsAuth;
+      Promise.resolve(sources[kind]?.authorize()).then(() => { needsAuth = null; paused = false; work(); updateBar(); })
+        .catch(e => toast('Sign-in didn’t finish: ' + (e?.message || e)));
+      return;
+    }
     if (pcWaiting && !paused) { clearTimeout(pcRetry); pcWaiting = false; work(); return updateBar(); }
     paused = !paused; if (!paused) work(); updateBar();
   };
@@ -325,6 +346,28 @@
     return 'ok';
   }
 
+  // Queue songs from a cloud folder: listed at once (from their file names), downloaded in turn.
+  async function queueExternal(kind, items) {
+    const known = await VortexDB.all('tracks').catch(() => []);
+    const byId = new Map(known.map(t => [t.id, t])), byFile = new Set(known.filter(t => !t.pending).map(t => t.file + '|' + t.size));
+    const fresh = [];
+    let queued = 0, have = 0;
+    for (const it of items) {
+      const cur = byId.get(it.id);
+      if ((cur && !cur.pending) || byFile.has(it.name + '|' + it.size)) { have++; continue; } // already on the iPhone
+      if (!cur) {
+        const g = guess(it.name), ext = it.name.split('.').pop().toLowerCase();
+        fresh.push({ id: it.id, file: it.name, size: it.size || 0, added: Date.now(), duration: 0, pending: true, ext: { kind, ref: it.ref, name: it.name, size: it.size || 0 },
+          title: g.title || it.name, artist: g.artist || 'Unknown Artist', album: it.album || 'Unknown Album', albumArtist: '', genre: '',
+          year: '', track: '', disc: '', codec: ext.toUpperCase(), bitrate: '', art: false });
+      }
+      if (!extIds.has(it.id)) { extIds.set(it.id, { kind, ref: it.ref, name: it.name, size: it.size || 0 }); lostIds.delete(it.id); queue.push(it.id); total++; queued++; }
+    }
+    if (fresh.length) await VortexDB.putTracks(fresh);
+    if (queued) { barHidden = false; paused = false; needsAuth = null; updateBar(); refresh(); work(); }
+    return { queued, have };
+  }
+
   // The queue: one song at a time in the background, as fast as storage allows.
   async function work() {
     if (running) return;
@@ -332,10 +375,18 @@
     let lastRefresh = Date.now(), quota = false;
     try {
       while (queue.length && !paused) {
-        const id = queue[0], file = picked.get(id), rid = remoteIds.get(id);
-        if (!file && !rid) { queue.shift(); continue; }
+        const id = queue[0], file = picked.get(id), rid = remoteIds.get(id), ext = extIds.get(id);
+        if (!file && !rid && !ext) { queue.shift(); continue; }
         try {
-          if (rid) {
+          if (ext) {
+            const src = sources[ext.kind];
+            if (!src) throw pcError('Offline', 'source not ready');
+            const got = await src.fetch(ext);
+            const r = await copyOne(id, got);
+            if (r === 'unplayable') { failed.push(ext.name); await VortexDB.remove([id]).catch(() => {}); forget([id]); }
+            else { copied++; finished.add(id); window.dispatchEvent(new CustomEvent('vortex-track-ready', { detail: id })); }
+            extIds.delete(id); pcWaiting = false;
+          } else if (rid) {
             const r = await copyRemote(id, rid);
             if (r === 'ok') { copied++; finished.add(id); window.dispatchEvent(new CustomEvent('vortex-track-ready', { detail: id })); }
             remoteIds.delete(id); pcWaiting = false;
@@ -347,7 +398,9 @@
           }
         } catch (e) {
           if (e && e.name === 'QuotaExceededError') { quota = true; break; }
-          if (rid && e && e.name === 'Offline') {
+          if (ext && e && e.name === 'NeedsAuth') { needsAuth = ext.kind; barHidden = false; updateBar(); break; }
+          if (ext && e && e.name === 'Gone') { failed.push(ext.name); extIds.delete(id); await VortexDB.remove([id]).catch(() => {}); forget([id]); continue; }
+          if ((rid || ext) && e && (e.name === 'Offline' || e.name === 'TypeError')) {
             // PC asleep, VORTEX closed there, or Tailscale off: wait and try again by itself.
             pcWaiting = true; updateBar();
             clearTimeout(pcRetry); pcRetry = setTimeout(() => { pcWaiting = false; work(); }, 15000);
@@ -355,6 +408,7 @@
           }
           if (rid && e && e.name === 'Unpaired') { await pcUnlink(); toast('The PC no longer knows this iPhone. Import → From my PC to pair again.'); break; }
           if (rid) { failed.push(id); remoteIds.delete(id); await VortexDB.remove([id]).catch(() => {}); forget([id]); continue; } // gone from the PC
+          if (ext) { failed.push(ext.name); extIds.delete(id); await VortexDB.remove([id]).catch(() => {}); forget([id]); continue; }
           if (lostFile(e)) {
             // iOS took the picked files back: everything still queued now needs re-picking.
             for (const q of queue) { lostIds.add(q); picked.delete(q); }
@@ -374,7 +428,7 @@
       if (!picked.size) window.dispatchEvent(new Event('vortex-import-done'));
     }
     refresh();
-    if (paused || pcWaiting) return;
+    if (paused || pcWaiting || needsAuth) return;
     if (quota) return toast('iPhone storage is full for VORTEX. ' + queue.length + ' songs were not copied.');
     if (lostIds.size) return toast('iOS took back the picked files. ' + lostIds.size + ' songs still need them: tap Pick files.');
     const { used } = await VortexDB.usage().catch(() => ({ used: 0 }));
@@ -441,9 +495,12 @@
     // false for a song still waiting: for its file (iOS closed VORTEX) or its download from the PC.
     playable: t => !t?.pending || picked.has(t.id) || blobs.has(t.id) || finished.has(t.id),
     // '' | 'copying' | 'downloading' | 'needs-file'
-    stateOf: t => !t?.pending || finished.has(t.id) ? '' : picked.has(t.id) ? 'copying' : remoteIds.has(t.id) ? 'downloading' : 'needs-file',
+    stateOf: t => !t?.pending || finished.has(t.id) ? '' : picked.has(t.id) ? 'copying' : remoteIds.has(t.id) || extIds.has(t.id) ? 'downloading' : 'needs-file',
     // Move a waiting PC song to the front of the queue (you tapped it).
-    hurry: t => { if (remoteIds.has(t?.id)) { bump(t.id); if (pcWaiting) { clearTimeout(pcRetry); pcWaiting = false; } work(); return true; } return false; },
+    hurry: t => { if (remoteIds.has(t?.id) || extIds.has(t?.id)) { bump(t.id); if (pcWaiting) { clearTimeout(pcRetry); pcWaiting = false; } work(); return true; } return false; },
+    // Cloud folders (drive.js).
+    registerSource: (kind, src) => { sources[kind] = src; if ([...extIds.values()].some(x => x.kind === kind)) setTimeout(work, 500); },
+    queueExternal,
     pc: { pair: pcPair, unlink: pcUnlink, library: pcLibrary, queue: queueRemote, link: () => pcLink, localId },
     importFiles,
     importing: () => importing
@@ -457,6 +514,7 @@
   for (const t of await VortexDB.all('tracks').catch(() => [])) {
     if (!t.pending) continue;
     if (t.remote && pcLink) { remoteIds.set(t.id, t.remote); queue.push(t.id); total++; }
+    else if (t.ext) { extIds.set(t.id, t.ext); queue.push(t.id); total++; }
     else lostIds.add(t.id);
   }
   updateBar();
@@ -464,6 +522,6 @@
   // Build number at the bottom of the library, so it's easy to tell which version is running.
   const build = document.createElement('p');
   build.id = 'build'; build.style.cssText = 'text-align:center;margin:28px 0 8px;font-size:12px';
-  build.textContent = 'VORTEX for iPhone · build e790e0d89802';
+  build.textContent = 'VORTEX for iPhone · build 64f564c6222c';
   document.getElementById('library').append(build);
 })();

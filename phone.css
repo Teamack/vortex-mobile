@@ -103,3 +103,5 @@ output{position:fixed;bottom:calc(140px + env(safe-area-inset-bottom));align-sel
 .synclist .row{gap:8px}.synclist .row button{flex:none;min-width:64px;background:#00f0ff14;color:var(--accent)}
 .synclist .row button:disabled{background:none;color:var(--dim)}
 .synclist .track span{display:block;min-width:0}
+.sync .scanner{width:100%;aspect-ratio:1;object-fit:cover;border-radius:14px;background:#000;margin:8px 0}
+.sync>button{width:100%;margin:6px 0}

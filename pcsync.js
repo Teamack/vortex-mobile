@@ -24,6 +24,59 @@
     if (!sheet.open) sheet.showModal();
   }
 
+  // Scan the iPhone app QR code shown in VORTEX on the PC (Connect → iPhone app box).
+  const loadScript = src => new Promise((ok, fail) => {
+    if (window.jsQR) return ok();
+    const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => fail(Error('Could not load the scanner.'));
+    document.head.append(s);
+  });
+  let stream = null, scanning = false;
+  function stopScan() { scanning = false; stream?.getTracks().forEach(t => t.stop()); stream = null; }
+  sheet.addEventListener('close', stopScan);
+  async function scan() {
+    const video = Object.assign(el('video', null, 'scanner'), { muted: true, playsInline: true, autoplay: true });
+    video.setAttribute('playsinline', '');
+    const status = el('p', 'Point the camera at the QR code in the iPhone app box on your PC (VORTEX → Connect).');
+    sheet.replaceChildren(head('Scan the PC code'), video, status, btn('Type it instead', () => { stopScan(); pairForm(); }));
+    try {
+      await loadScript('jsqr.js');
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+    } catch (e) {
+      status.textContent = e && e.name === 'NotAllowedError' ? 'Camera access is off for VORTEX. Allow it in Settings, or type the code instead.' : (e.message || 'The camera isn’t available. Type the code instead.');
+      return;
+    }
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
+    scanning = true;
+    let last = 0;
+    const tick = async now => {
+      if (!scanning) return;
+      if (now - last > 150 && video.videoWidth) {
+        last = now;
+        const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
+        canvas.width = Math.round(video.videoWidth * scale); canvas.height = Math.round(video.videoHeight * scale);
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const found = window.jsQR(ctx.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height, { inversionAttempts: 'attemptBoth' });
+        const m = found && /^VORTEXAPP:([a-z0-9.-]+(?::\d+)?)\/([A-Z0-9]{8})$/i.exec(found.data.trim());
+        if (m) {
+          stopScan();
+          status.textContent = 'Pairing with ' + m[1] + '…';
+          try {
+            localStorage.setItem('vortex.pcHost', m[1]);
+            await api().pair(m[1], m[2]);
+            toast('Linked to your PC');
+            return browse();
+          } catch (e) { return pairForm(e.message || String(e)); }
+        }
+        if (found && /^https?:\/\/[^#]+#[0-9a-f]{48}$/i.test(found.data.trim()))
+          status.textContent = 'That’s the Desktop remote QR code. Scan the one in the iPhone app box below it.';
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+
   function pairForm(message) {
     const address = Object.assign(el('input'), { placeholder: 'desktop-name.tailnet.ts.net', autocapitalize: 'none', autocomplete: 'off', spellcheck: false, inputMode: 'url' });
     address.value = localStorage.getItem('vortex.pcHost') || '';
@@ -40,14 +93,16 @@
     }, 'accent');
     const steps = el('ol', null, 'steps');
     for (const s of ['Keep Tailscale on, on this iPhone and the PC.',
-      'On the PC: VORTEX → Connect → choose Tailscale → Create QR code.',
-      'Type the iPhone app address and code shown under the QR code here.'])
+      'On the PC: VORTEX → Connect → choose Tailscale → Create QR code (or Get code).',
+      'Tap Scan and point at the QR code in the “iPhone app” box. Don’t use the Camera app: it opens the desktop remote.'])
       steps.append(el('li', s));
+    const scanBtn = btn('Scan the code on your PC', scan, 'accent');
+    const or = el('p', 'Or type the address and code shown in that box:');
     const a = el('label'); a.append(el('span', 'PC address'), address);
     const c = el('label'); c.append(el('span', 'Code'), code);
-    sheet.replaceChildren(head('Link your PC'), steps, a, c, status, go);
+    go.classList.remove('accent');
+    sheet.replaceChildren(head('Link your PC'), steps, scanBtn, or, a, c, go, status);
     if (!sheet.open) sheet.showModal();
-    (address.value ? code : address).focus();
   }
 
   // Browse the PC library and queue downloads.
